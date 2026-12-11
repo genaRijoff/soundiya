@@ -33,6 +33,8 @@ pub struct Context {
     pub voice: VoiceHandle,
     /// "передай …" phrases waiting for the Telegram bot (`MESSAGES`).
     pub mailbox: Arc<crate::mailbox::Mailbox>,
+    /// "узнай …" questions waiting for the Telegram bot (`QUESTIONS`).
+    pub asks: Arc<crate::asks::Asks>,
     /// Where Alice reads `SAY` text aloud; None when speech is off.
     pub speaker: Option<std::net::SocketAddr>,
     pub guard: Arc<crate::audio_guard::AudioGuard>,
@@ -89,7 +91,7 @@ fn signed_in(context: &Context) -> Result<(), String> {
     }
 }
 
-/// `SAY <text>`: Alice reads a short answer aloud, after her own answer was cancelled.
+/// `SAY <text>`: Alice reads a short answer aloud, once her own answer is surely cancelled.
 fn say(context: &Context, text: &str) -> Result<String, String> {
     let address = context.speaker.ok_or("speech is off")?;
     if text.chars().count() > 300 {
@@ -99,7 +101,7 @@ fn say(context: &Context, text: &str) -> Result<String, String> {
     // Keeps the music guard from pausing the station's player (and her voice) meanwhile.
     guard.hold(std::time::Duration::from_secs(20));
     tokio::spawn(async move {
-        tokio::time::sleep(voice::CANCELS_DONE).await;
+        voice::after_cancels().await;
         match voice::say(address, &text).await {
             Ok(()) => eprintln!("say: '{text}'"),
             Err(e) => eprintln!("say: {e}"),
@@ -128,14 +130,105 @@ async fn session(
     context: Arc<Context>,
 ) -> io::Result<()> {
     let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
     let mut line = String::new();
     // A pasted browser header or cURL command is long, but never more than this.
-    BufReader::new(reader.take(32 * 1024)).read_line(&mut line).await?;
-    let reply = match handle(line.trim(), &sender, &context).await {
+    (&mut reader).take(32 * 1024).read_line(&mut line).await?;
+    let line = line.trim();
+    let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
+    let result = if command.eq_ignore_ascii_case("VOICESTREAM") {
+        voice_stream(argument.trim(), &mut reader, &context).await
+    } else {
+        handle(line, &sender, &context).await
+    };
+    let reply = match result {
         Ok(text) => format!("OK {text}\n"),
         Err(text) => format!("ERROR {text}\n"),
     };
     writer.write_all(reply.as_bytes()).await
+}
+
+/// The longest speech one `VOICESTREAM` may bring.
+const STREAM_MAX: std::time::Duration = std::time::Duration::from_secs(180);
+/// A stream whose sender goes quiet for this long is over.
+const STREAM_READ_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `VOICESTREAM <rate>`, followed on the same connection by raw speech (s16le mono at `rate`)
+/// until the sender closes its side: plays while it arrives, with the music paused meanwhile.
+async fn voice_stream(
+    argument: &str,
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    context: &Context,
+) -> Result<String, String> {
+    let rate: u32 = argument
+        .parse()
+        .map_err(|_| "voicestream takes a sample rate: VOICESTREAM 24000".to_owned())?;
+    let (chunks, outcome) = context.voice.stream(rate)?;
+    let samples = pump(reader, &chunks, rate).await.map_err(|e| {
+        // The audio thread let go of it: say why (cut short, or the card failed).
+        if e == STREAM_CUT {
+            let why = outcome.lock().unwrap().clone();
+            format!("voicestream: {}", why.unwrap_or_else(|| "cut short".into()))
+        } else {
+            e
+        }
+    })?;
+    Ok(format!(
+        "voicestream {:.1} s",
+        samples as f64 / f64::from(rate)
+    ))
+}
+
+/// What `pump` returns when the audio thread no longer takes the stream.
+const STREAM_CUT: &str = "voicestream: cut short";
+
+/// Moves a stream's bytes to the audio thread as chunks of samples; how many samples it took.
+async fn pump(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    chunks: &std::sync::mpsc::SyncSender<Vec<i16>>,
+    rate: u32,
+) -> Result<u64, String> {
+    // A tenth of a second per chunk keeps a stop quick and the overhead small.
+    let mut buffer = vec![0u8; (rate as usize / 10).max(1) * 2];
+    let mut odd: Option<u8> = None;
+    let (mut samples, limit) = (0u64, u64::from(rate) * STREAM_MAX.as_secs());
+    loop {
+        let n = match tokio::time::timeout(STREAM_READ_IDLE, reader.read(&mut buffer)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(samples),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(format!("voicestream: {e}")),
+        };
+        let mut bytes = &buffer[..n];
+        let mut chunk = Vec::with_capacity(n / 2 + 1);
+        if let Some(low) = odd.take() {
+            chunk.push(i16::from_le_bytes([low, bytes[0]]));
+            bytes = &bytes[1..];
+        }
+        let pairs = bytes.chunks_exact(2);
+        odd = pairs.remainder().first().copied();
+        chunk.extend(pairs.map(|b| i16::from_le_bytes([b[0], b[1]])));
+        if chunk.is_empty() {
+            continue;
+        }
+        samples += chunk.len() as u64;
+        if samples > limit {
+            return Err(format!("voicestream: longer than {} s", STREAM_MAX.as_secs()));
+        }
+        let mut chunk = Some(chunk);
+        // The audio thread takes chunks at the pace it plays them; wait here while it is full.
+        while let Some(c) = chunk.take() {
+            match chunks.try_send(c) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(c)) => {
+                    chunk = Some(c);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(STREAM_CUT.into());
+                }
+            }
+        }
+    }
 }
 
 fn send(sender: &mpsc::Sender<Event>, intent: Intent) -> Result<String, String> {
@@ -235,6 +328,22 @@ async fn handle(
         "VOICE" if !argument.is_empty() => context.voice.play_file(argument),
         "VOICE" => Err("voice takes a file path".into()),
         "MESSAGES" => Ok(context.mailbox.collect()),
+        // `QUESTIONS <ms> <topics>`: a long poll for "узнай …" questions; see `asks`.
+        "QUESTIONS" => {
+            let (wait, skip) = argument.split_once(' ').unwrap_or((argument, ""));
+            let wait: u64 = wait
+                .parse()
+                .map_err(|_| "questions takes a wait in ms, then *, - or topics".to_owned())?;
+            let skip = crate::asks::parse_skip(skip);
+            Ok(context
+                .asks
+                .collect(std::time::Duration::from_millis(wait), skip)
+                .await)
+        }
+        "ASKOFF" => {
+            context.asks.release();
+            Ok("askoff".into())
+        }
         "SAY" if !argument.is_empty() => say(context, argument),
         "SAY" => Err("say takes the text".into()),
         "JUMP" => match argument.parse::<usize>() {
@@ -294,7 +403,43 @@ fn volume_target(argument: &str, current: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{track_ids, volume_target};
+    use super::{pump, track_ids, volume_target};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_voice_stream_becomes_samples_whatever_the_reads_split() {
+        let (sender, chunks) = std::sync::mpsc::sync_channel(64);
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            // Sample 0x0201, then -1 split across two writes, then i16::MIN.
+            client.write_all(&[0x01, 0x02, 0xff]).await.unwrap();
+            client.write_all(&[0xff]).await.unwrap();
+            client.write_all(&[0x00, 0x80, 0x07]).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let taken = pump(&mut server, &sender, 8_000).await.unwrap();
+        writer.await.unwrap();
+        let samples: Vec<i16> = chunks.try_iter().flatten().collect();
+        // The odd byte at the end is no sample.
+        assert_eq!(samples, [0x0201, -1, i16::MIN]);
+        assert_eq!(taken, 3);
+    }
+
+    #[tokio::test]
+    async fn a_voice_stream_stops_when_cut_short_or_too_long() {
+        let (sender, chunks) = std::sync::mpsc::sync_channel(64);
+        drop(chunks);
+        let mut reader: &[u8] = &[1, 2, 3, 4];
+        assert_eq!(
+            pump(&mut reader, &sender, 8_000).await,
+            Err(super::STREAM_CUT.into())
+        );
+        let (sender, chunks) = std::sync::mpsc::sync_channel(1 << 16);
+        let long = vec![0u8; 8_000 * 2 * (super::STREAM_MAX.as_secs() as usize + 1)];
+        let mut reader: &[u8] = &long;
+        assert!(pump(&mut reader, &sender, 8_000).await.unwrap_err().contains("longer than"));
+        drop(chunks);
+    }
     #[test]
     fn playids_takes_a_bounded_list_of_numbers() {
         assert_eq!(track_ids("11, 22,33"), Ok(vec![11, 22, 33]));
