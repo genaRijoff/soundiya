@@ -71,7 +71,10 @@ soundiya - SoundCloud for Yandex Stations
   soundiya status             what is playing now
   soundiya state              the same and the queue, as JSON (for scripts and bots)
   soundiya jump N             play track N of the queue
-  soundiya check              test SoundCloud access and the DPI bypass
+  soundiya talk               Alice listens now, without her name; with the Telegram bot's
+                              conversations on, what is said goes to its agent (for a wake
+                              word of your own)
+  soundiya check             test SoundCloud access and the DPI bypass
   soundiya strategies         list the bypass strategies (Flowseal presets and built-in tricks)
   soundiya strategy NAME      choose one (alt11, general, simple-fake, split, auto, off, ...)
   soundiya auto [--first]     diagnostics: try every strategy, keep the best one
@@ -152,6 +155,7 @@ fn main() -> ExitCode {
         "status" => command_line("STATUS", ""),
         "state" => command_line("STATE", ""),
         "jump" => command_line("JUMP", &rest),
+        "talk" => command_line("TALK", ""),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -745,6 +749,18 @@ impl App {
             }
             return;
         }
+        // A phrase of a conversation with the bot's agent ("позови Витю", then on).
+        if let Intent::Talk(kind, said) = &event.intent {
+            match self.asks.take_talk(*kind, said) {
+                asks::Take::Taken => {
+                    self.silence(from_voice);
+                    eprintln!("voice: {kind:?} for the bot's agent");
+                }
+                asks::Take::Skipped => eprintln!("voice: a question for Alice herself"),
+                asks::Take::NoBot => {}
+            }
+            return;
+        }
         if self.handed_over {
             if from_voice || matches!(event.intent, Intent::Toggle) {
                 match event.intent {
@@ -892,7 +908,8 @@ impl App {
             | Intent::CancelSleep
             | Intent::Jump(_)
             | Intent::Message(_)
-            | Intent::Ask(_) => {}
+            | Intent::Ask(_)
+            | Intent::Talk(..) => {}
         }
     }
 
@@ -1022,6 +1039,7 @@ async fn daemon(options: Options) -> Result<(), String> {
         mailbox: mailbox.clone(),
         asks: asks.clone(),
         speaker: native.filter(|_| config.speech),
+        alice: native.filter(|_| voice_enabled),
         guard: guard.clone(),
     });
     tokio::spawn({
