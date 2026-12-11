@@ -67,9 +67,20 @@ const STREAM_LOW_MS: u64 = 40;
 /// `default` on the Mini 1 takes 16 kHz but not 24 kHz); the speech is resampled to it.
 const SPEECH_FALLBACK_RATES: [u32; 3] = [48_000, 44_100, 16_000];
 
-/// How a `VOICESTREAM` ended when it did not simply play out: "cut short: …" (a stop, a
-/// pause, Alice listening) or "failed: …" (the card). The control socket reports it.
-pub type StreamOutcome = Arc<std::sync::Mutex<Option<String>>>;
+/// How a `VOICESTREAM` ended, sent by the audio thread once it is done with the speech; the
+/// control socket answers with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// To its end: samples played, and how much of it the card still holds (ms).
+    Played { samples: u64, left_ms: u64 },
+    /// Cut short, and why (a stop, a pause, Alice listening).
+    Cut(&'static str),
+    /// The card failed.
+    Failed(String),
+}
+
+/// Rates the card refused for speech (`hw_params`), not tried again until the next start.
+static REFUSED_RATES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Debug)]
 pub enum Event {
@@ -110,7 +121,7 @@ pub enum Speech {
     Stream {
         rate: u32,
         chunks: std_mpsc::Receiver<Vec<i16>>,
-        outcome: StreamOutcome,
+        ended: tokio::sync::oneshot::Sender<StreamEnd>,
     },
 }
 impl Speech {
@@ -209,12 +220,13 @@ impl VoiceHandle {
     }
 
     /// `VOICESTREAM <rate>`: speech that plays while it arrives. Chunks of mono samples go into
-    /// the returned sender (it refuses them once the stream was cut short or failed, and the
-    /// outcome says which); dropping it ends the speech after what was sent.
+    /// the returned sender (it refuses them once the stream was cut short or failed); dropping
+    /// it ends the speech after what was sent. The receiver tells how it ended, once it did.
     pub fn stream(
         &self,
         rate: u32,
-    ) -> Result<(std_mpsc::SyncSender<Vec<i16>>, StreamOutcome), String> {
+    ) -> Result<(std_mpsc::SyncSender<Vec<i16>>, tokio::sync::oneshot::Receiver<StreamEnd>), String>
+    {
         stream_in(rate, &self.commands, &self.shared)
     }
 }
@@ -223,7 +235,7 @@ fn stream_in(
     rate: u32,
     commands: &std_mpsc::Sender<Command>,
     shared: &Shared,
-) -> Result<(std_mpsc::SyncSender<Vec<i16>>, StreamOutcome), String> {
+) -> Result<(std_mpsc::SyncSender<Vec<i16>>, tokio::sync::oneshot::Receiver<StreamEnd>), String> {
     if !STREAM_RATES.contains(&rate) {
         return Err(format!(
             "voicestream takes a rate of {} to {} Hz",
@@ -235,37 +247,60 @@ fn stream_in(
         return Err("voice: another message is playing".to_owned());
     }
     let (sender, chunks) = std_mpsc::sync_channel(STREAM_CHUNKS);
-    let outcome = StreamOutcome::default();
+    let (ended, end) = tokio::sync::oneshot::channel();
     let speech = Speech::Stream {
         rate,
         chunks,
-        outcome: outcome.clone(),
+        ended,
     };
     if commands.send(Command::Voice(speech)).is_err() {
         shared.voice.store(false, Ordering::Release);
         return Err("voice: the player is gone".into());
     }
-    Ok((sender, outcome))
+    Ok((sender, end))
 }
 
-/// Opens the card for speech at `rate`, or else at a rate it takes.
+/// Opens the card for speech at `rate`, or else at a rate it takes. A rate the card refused
+/// (Alice's `default` on the Mini 1 refuses 24 kHz) is not tried again: speech then opens at
+/// once at the rate that worked.
 fn open_for_speech(device: &str, rate: u32) -> Result<Output, String> {
-    let (out, opened_at) = first_rate(rate, |r| Output::open(device, r))?;
-    if opened_at != rate {
-        eprintln!("voice: the card refuses {rate} Hz; speech goes at {} Hz", out.rate);
+    let refused = REFUSED_RATES.lock().unwrap().clone();
+    let (out, refused_now) = first_rate(rate, &refused, |r| Output::open(device, r))?;
+    if !refused_now.is_empty() {
+        let rates: Vec<String> = refused_now.iter().map(u32::to_string).collect();
+        eprintln!(
+            "voice: the card refuses {} Hz; speech goes at {} Hz from now on",
+            rates.join(", "),
+            out.rate
+        );
+        REFUSED_RATES.lock().unwrap().extend(refused_now);
     }
     Ok(out)
 }
 
-/// Tries `rate`, then the fallback rates; the first that opens, and at which rate it was asked
-/// for. The error is the one for `rate` itself.
-fn first_rate<T>(rate: u32, mut open: impl FnMut(u32) -> Result<T, String>) -> Result<(T, u32), String> {
-    let mut first_error = None;
-    let rates = std::iter::once(rate).chain(SPEECH_FALLBACK_RATES.into_iter().filter(|&r| r != rate));
+/// Tries `rate`, then the fallback rates, passing over those in `refused` (unless that leaves
+/// none); the first that opens, and the rates the card refused on the way (an error about its
+/// parameters, not a busy device, before another rate opened). The error is the first one.
+fn first_rate<T>(
+    rate: u32,
+    refused: &[u32],
+    mut open: impl FnMut(u32) -> Result<T, String>,
+) -> Result<(T, Vec<u32>), String> {
+    let all: Vec<u32> = std::iter::once(rate)
+        .chain(SPEECH_FALLBACK_RATES.into_iter().filter(|&r| r != rate))
+        .collect();
+    let mut rates: Vec<u32> = all.iter().copied().filter(|r| !refused.contains(r)).collect();
+    if rates.is_empty() {
+        rates = all;
+    }
+    let (mut first_error, mut refused_now) = (None, Vec::new());
     for candidate in rates {
         match open(candidate) {
-            Ok(out) => return Ok((out, candidate)),
+            Ok(out) => return Ok((out, refused_now)),
             Err(e) => {
+                if e.contains("hw_params") {
+                    refused_now.push(candidate);
+                }
                 first_error.get_or_insert(e);
             }
         }
@@ -891,23 +926,24 @@ impl Worker {
     /// cuts it short (stop, another track, pause) and returns that command; resume, skips and
     /// another message meanwhile are dropped. The track position is left unchanged.
     fn voice(&self, speech: Speech, output: &mut Option<Output>) -> Option<Command> {
-        let stream = match &speech {
-            Speech::Stream { rate, outcome, .. } => Some((*rate, outcome.clone())),
-            Speech::Clip(_) => None,
+        let rate = speech.rate();
+        let (clip, stream) = match speech {
+            Speech::Clip(samples) => (samples, None),
+            Speech::Stream { chunks, ended, .. } => (Vec::new(), Some((chunks, ended))),
         };
-        let played = std::cell::Cell::new(0u64);
+        let (played, left_ms) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
         let result = (|| -> Result<Option<Command>, String> {
             if output.is_none() {
-                *output = Some(open_for_speech(&self.device, speech.rate())?);
+                *output = Some(open_for_speech(&self.device, rate)?);
             }
             let out = output.as_mut().unwrap();
             let frames_before = out.frames;
-            let mut mouth = Mouth::new(speech.rate(), out.rate);
-            let cut = match speech {
-                Speech::Clip(samples) => {
+            let mut mouth = Mouth::new(rate, out.rate);
+            let cut = match &stream {
+                None => {
                     let mut cut = None;
                     // A tenth of a second at a time, so a stop or a pause is not kept waiting.
-                    for chunk in samples.chunks(VOICE_RATE as usize / 10) {
+                    for chunk in clip.chunks(VOICE_RATE as usize / 10) {
                         if let Some(command) = self.cut_short() {
                             cut = Some(command);
                             break;
@@ -916,9 +952,12 @@ impl Worker {
                     }
                     cut
                 }
-                Speech::Stream { rate, chunks, .. } => {
-                    let (cut, samples) = self.stream(rate, &chunks, out, &mut mouth)?;
+                Some((chunks, _)) => {
+                    let (cut, samples) = self.stream(rate, chunks, out, &mut mouth)?;
                     played.set(samples);
+                    // What the card still holds plays out on its own; say how long that is.
+                    let left = out.pcm.delay().map_or(0, |frames| frames.max(0) as u64);
+                    left_ms.set(left * 1000 / u64::from(out.rate.max(1)));
                     cut
                 }
             };
@@ -929,20 +968,26 @@ impl Worker {
             out.frames = frames_before;
             Ok(cut)
         })();
-        if let Some((rate, outcome)) = stream {
-            let seconds = played.get() as f64 / f64::from(rate);
-            let ended = match &result {
-                Ok(None) => None,
-                Ok(Some(command)) => Some(format!("cut short: {}", cut_reason(command))),
-                Err(e) => Some(format!("failed: {e}")),
-            };
-            eprintln!(
-                "voice: stream at {rate} Hz, {seconds:.1} s{}",
-                ended.as_deref().map(|e| format!(", {e}")).unwrap_or_default()
-            );
-            *outcome.lock().unwrap() = ended;
-        }
         self.shared.voice.store(false, Ordering::Release);
+        if let Some((chunks, ended)) = stream {
+            drop(chunks);
+            let end = match &result {
+                Ok(None) => StreamEnd::Played {
+                    samples: played.get(),
+                    left_ms: left_ms.get(),
+                },
+                Ok(Some(command)) => StreamEnd::Cut(cut_reason(command)),
+                Err(e) => StreamEnd::Failed(e.clone()),
+            };
+            let seconds = played.get() as f64 / f64::from(rate);
+            let how = match &end {
+                StreamEnd::Played { .. } => String::new(),
+                StreamEnd::Cut(why) => format!(", cut short: {why}"),
+                StreamEnd::Failed(e) => format!(", failed: {e}"),
+            };
+            eprintln!("voice: stream at {rate} Hz, {seconds:.1} s{how}");
+            let _ = ended.send(end);
+        }
         result.unwrap_or_else(|e| {
             eprintln!("voice: {e}");
             *output = None;
@@ -1269,7 +1314,7 @@ mod tests {
             }
         };
         // Arrives in pieces, with a pause in the middle, and ends when the sender goes.
-        let (chunks, outcome) = voice.stream(24_000).unwrap();
+        let (chunks, mut outcome) = voice.stream(24_000).unwrap();
         for _ in 0..3 {
             chunks.send(vec![1000; 2_400]).unwrap();
         }
@@ -1277,20 +1322,21 @@ mod tests {
         chunks.send(vec![-1000; 2_400]).unwrap();
         drop(chunks);
         wait_free();
-        assert_eq!(*outcome.lock().unwrap(), None, "it played out");
+        let end = outcome.try_recv().expect("it says how it ended");
+        assert!(
+            matches!(end, StreamEnd::Played { samples: 9_600, .. }),
+            "it played out: {end:?}"
+        );
         // A stream that never sends anything ends too, and the next one may start.
         let (silent, _) = voice.stream(16_000).unwrap();
         drop(silent);
         wait_free();
         // Alice starts listening: the speech stops at once and the speaker is free.
-        let (chunks, outcome) = voice.stream(16_000).unwrap();
+        let (chunks, mut outcome) = voice.stream(16_000).unwrap();
         chunks.send(vec![0; 16_000]).unwrap();
         player.hush();
         wait_free();
-        assert_eq!(
-            outcome.lock().unwrap().as_deref(),
-            Some("cut short: Alice is listening")
-        );
+        assert_eq!(outcome.try_recv(), Ok(StreamEnd::Cut("Alice is listening")));
         let started = Instant::now();
         while chunks.send(vec![0; 1_600]).is_ok() {
             assert!(started.elapsed() < Duration::from_secs(5), "never hushed");
@@ -1313,28 +1359,48 @@ mod tests {
         }
     }
     #[test]
-    fn speech_falls_back_to_a_rate_the_card_takes() {
-        let mut tried = Vec::new();
-        let opened = first_rate(24_000, |r| {
+    fn speech_falls_back_to_a_rate_the_card_takes_and_remembers_it() {
+        let card = |takes: u32, tried: &mut Vec<u32>, r: u32| {
             tried.push(r);
-            if r == 44_100 { Ok(r) } else { Err(format!("{r} refused")) }
-        });
-        assert_eq!(opened, Ok((44_100, 44_100)));
-        assert_eq!(tried, [24_000, 48_000, 44_100]);
-        // Its own rate first, never twice.
+            if r == takes {
+                Ok(r)
+            } else {
+                Err(format!("audio device default: snd_pcm_hw_params {r} refused"))
+            }
+        };
         let mut tried = Vec::new();
-        let opened = first_rate(16_000, |r| {
+        let opened = first_rate(24_000, &[], |r| card(44_100, &mut tried, r));
+        assert_eq!(opened, Ok((44_100, vec![24_000, 48_000])));
+        assert_eq!(tried, [24_000, 48_000, 44_100]);
+        // Rates refused before are passed over: the speech opens at once.
+        let mut tried = Vec::new();
+        let opened = first_rate(24_000, &[24_000, 48_000], |r| card(44_100, &mut tried, r));
+        assert_eq!(opened, Ok((44_100, vec![])));
+        assert_eq!(tried, [44_100]);
+        // Its own rate first, never twice; a card that takes nothing is remembered for nothing.
+        let mut tried = Vec::new();
+        let opened = first_rate(16_000, &[], |r| {
             tried.push(r);
             Err::<u32, _>(format!("{r} refused"))
         });
         assert_eq!(opened, Err("16000 refused".into()));
         assert_eq!(tried, [16_000, 48_000, 44_100]);
+        // Everything refused before: all are tried again rather than none.
+        let mut tried = Vec::new();
+        let all = [24_000, 48_000, 44_100, 16_000];
+        let opened = first_rate(24_000, &all, |r| card(16_000, &mut tried, r));
+        assert_eq!(opened, Ok((16_000, vec![24_000, 48_000, 44_100])));
+        // A busy card (no parameter refusal) is not remembered as refusing.
+        let opened = first_rate(24_000, &[], |r| {
+            if r == 48_000 { Ok(r) } else { Err("audio device default: Device or resource busy".to_owned()) }
+        });
+        assert_eq!(opened, Ok((48_000, vec![])));
     }
     /// A card that cannot be opened at all: the stream fails, says why, and frees the speaker.
     #[test]
     fn a_voice_stream_on_a_missing_card_fails_and_says_why() {
         let (player, _events) = Player::spawn("no-such-card".into(), Arc::new(Ducking::new()));
-        let (chunks, outcome) = player.voice_handle().stream(24_000).unwrap();
+        let (chunks, mut outcome) = player.voice_handle().stream(24_000).unwrap();
         let started = Instant::now();
         while chunks.send(vec![0; 2_400]).is_ok() {
             assert!(started.elapsed() < Duration::from_secs(5), "never refused");
@@ -1344,8 +1410,10 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "the speaker stays busy");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let outcome = outcome.lock().unwrap().clone().unwrap_or_default();
-        assert!(outcome.starts_with("failed: audio device no-such-card"), "{outcome}");
+        let Ok(StreamEnd::Failed(why)) = outcome.try_recv() else {
+            panic!("no failure reported");
+        };
+        assert!(why.starts_with("audio device no-such-card"), "{why}");
     }
     #[test]
     fn a_voice_stream_needs_a_sane_rate_and_a_free_speaker() {
