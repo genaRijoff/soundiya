@@ -51,6 +51,9 @@ pub enum Intent {
     /// "узнай, сколько лететь до Луны": the question as said, for the bot to answer (see
     /// `asks`); Alice keeps it when no bot asks or the topic is hers.
     Ask(String),
+    /// A phrase of a conversation with the bot's agent ("позови Витю", then anything that is
+    /// not a command); see `talking`.
+    Talk(crate::asks::Kind, String),
 }
 pub struct Event {
     pub intent: Intent,
@@ -477,6 +480,174 @@ fn asking(text: &str) -> bool {
     after_trigger(&plain, ASK_TRIGGERS).is_some()
 }
 
+/// The forms a name takes in a phrase: "витя" → витя, вити, вите, витю, витей, витею;
+/// "олег" → олег, олега, олегу, олегом, олеге. `name` is lower case (`asks::parse_name`).
+fn name_forms(name: &str) -> Vec<String> {
+    let mut chars: Vec<char> = name.chars().collect();
+    let last = chars.last().copied().unwrap_or(' ');
+    let endings: &[&str] = match last {
+        'я' => &["я", "и", "е", "ю", "ей", "ею"],
+        'а' => &["а", "ы", "и", "е", "у", "ой", "ою"],
+        'й' => &["й", "я", "ю", "ем", "е"],
+        'ь' => &["ь", "я", "ю", "ем", "е", "и"],
+        c if "бвгджзклмнпрстфхцчшщ".contains(c) => &["", "а", "у", "ом", "е"],
+        _ => &[""],
+    };
+    if matches!(last, 'я' | 'а' | 'й' | 'ь') {
+        chars.pop();
+    }
+    let stem: String = chars.into_iter().collect();
+    let mut forms: Vec<String> = endings.iter().map(|e| format!("{stem}{e}")).collect();
+    if !forms.iter().any(|f| f == name) {
+        forms.push(name.to_owned());
+    }
+    forms
+}
+
+/// Words that call the agent along with its name anywhere in a short phrase ("позови Витю",
+/// "давай поговорим с Витей"); a plain mention ("включи Машу и Медведя") is no call.
+const CALLS: &[&str] = &[
+    "позови", "позовите", "зови", "покличь", "позвать", "поговорим", "поговорить", "поболтаем",
+    "поболтать", "побеседуем", "побеседовать", "привет", "приветик", "здравствуй",
+    "здравствуйте", "где",
+];
+/// After the name, a call with nothing to answer yet ("Витя, давай поговорим", "Витя, ты тут?").
+const CALL_REST: &[&str] = &[
+    "давай", "хочу", "можно", "ты", "тут", "здесь", "с", "со", "мной", "иди", "сюда", "ну",
+];
+/// Words that may open a phrase before the name or a question ("Алиса, а Витя …").
+const OPENERS: &[&str] = &["алиса", "эй", "а", "ну", "слушай"];
+/// Words around a goodbye that do not change it ("ладно, всё, пока, Витя").
+const BYE_FILLER: &[&str] = &[
+    "алиса", "а", "ну", "ладно", "ок", "окей", "все", "спасибо", "тогда", "давай", "тебе",
+    "большое", "уже",
+];
+/// The goodbyes that end a conversation, once `BYE_FILLER` and the name are left out.
+const BYES: &[&str] = &[
+    "пока", "пока пока", "до свидания", "досвидания", "до встречи", "до завтра", "хватит",
+    "стоп", "закончим", "заканчиваем", "закончили", "конец", "хватит болтать",
+    "хватит разговаривать", "закончим разговор", "конец разговора", "замолчи", "помолчи",
+    "отстань", "отбой", "выключись", "спокойной ночи", "иди спать", "мне пора", "я пошел",
+    "я пошла", "я спать",
+];
+/// Commands to the station or the home: the conversation is over and Alice takes them.
+const COMMAND_VERBS: &[&str] = &[
+    "включи", "выключи", "включай", "выключай", "включить", "выключить", "отключи", "поставь",
+    "запусти", "открой", "закрой", "убавь", "прибавь", "увеличь", "уменьши", "найди", "покажи",
+    "позвони", "напомни", "разбуди", "вруби", "останови", "продолжи", "перемотай", "установи",
+];
+
+/// "ладно, всё, пока" ends the conversation; "спасибо" alone does not (the agent answers it).
+fn goodbye(plain: &[String], forms: &[String]) -> bool {
+    let rest: Vec<&str> = plain
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !BYE_FILLER.contains(w) && !forms.iter().any(|f| f == w))
+        .collect();
+    if rest.is_empty() {
+        return plain.iter().any(|w| w == "все");
+    }
+    BYES.contains(&rest.join(" ").as_str())
+}
+
+/// "сыграй со мной в города": a game with the agent, not music.
+fn playing_with(plain: &[String]) -> bool {
+    plain.iter().enumerate().any(|(i, w)| {
+        matches!(w.as_str(), "поиграем" | "поиграй" | "поиграть" | "сыграем" | "сыграть")
+            || (matches!(w.as_str(), "сыграй" | "играй" | "играть")
+                && plain
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(next.as_str(), "в" | "со" | "с")))
+    })
+}
+
+/// What a phrase means for a conversation with the bot's agent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Talking {
+    /// For the agent.
+    Talk(crate::asks::Kind, String),
+    /// A command while a conversation went on: it is over, and the phrase goes on as usual.
+    Over,
+    /// Nothing to do with a conversation (or Alice's volume): as usual, and one going on goes on.
+    Aside,
+}
+
+/// Reads `text` for the agent called `name` (lower case) where the conversation `talk` stands:
+/// "Алиса, позови Витю" or "Алиса, Витя, почему небо синее?" starts one (with the question
+/// said, if any); while one goes on, a goodbye ends it, a command is `Over` and anything else
+/// is for the agent. `TALK` (`Called`): the phrase is the first of the conversation.
+pub fn talking(text: &str, name: &str, talk: crate::asks::Talk) -> Talking {
+    use crate::asks::{Kind, Talk};
+    let (words, plain) = phrase_words(text);
+    let forms = name_forms(name);
+    let first = plain
+        .iter()
+        .position(|w| !OPENERS.contains(&w.as_str()))
+        .unwrap_or(plain.len());
+    if first == plain.len() {
+        return Talking::Aside;
+    }
+    let said = |from: usize| {
+        let rest = rest_of(text, &words, from);
+        rest.trim_start_matches(|c: char| c.is_whitespace() || ",:—-".contains(c))
+            .to_owned()
+    };
+    // Said as it was, "Алиса" left out: the agent gets "а почему …" whole.
+    let alice = plain.iter().take_while(|w| w.as_str() == "алиса").count();
+    let whole = || said(alice.min(plain.len() - 1));
+    let named = plain.iter().position(|w| forms.contains(w));
+    let call = named.and_then(|at| {
+        if at == first {
+            // "Витя, почему …", or "Витя, давай поговорим" with nothing to answer yet.
+            let rest = &plain[at + 1..];
+            let calls = |w: &String| CALLS.contains(&w.as_str()) || CALL_REST.contains(&w.as_str());
+            Some(if rest.iter().all(calls) {
+                String::new()
+            } else {
+                said(at + 1)
+            })
+        } else {
+            (plain.len() <= 7 && plain.iter().any(|w| CALLS.contains(&w.as_str())))
+                .then(String::new)
+        }
+    });
+    match talk {
+        Talk::Off => match call {
+            Some(question) => Talking::Talk(Kind::Start, question),
+            None => Talking::Aside,
+        },
+        Talk::On | Talk::Called => {
+            let kind = if talk == Talk::Called { Kind::Start } else { Kind::Say };
+            if goodbye(&plain, &forms) {
+                return Talking::Talk(Kind::Bye, whole());
+            }
+            if call.is_some() {
+                return Talking::Talk(kind, whole());
+            }
+            match intent(text) {
+                Some(Intent::Ask(question)) => return Talking::Talk(kind, question),
+                Some(Intent::Play(_)) if playing_with(&plain) => {}
+                Some(_) => return Talking::Over,
+                None => {}
+            }
+            if native_volume_request(text) {
+                return Talking::Aside;
+            }
+            if COMMAND_VERBS.contains(&plain[first].as_str()) {
+                return Talking::Over;
+            }
+            Talking::Talk(kind, whole())
+        }
+    }
+}
+
+/// The name of the agent heard while the phrase is still being said: the bot may get ready.
+fn calling(text: &str, name: &str) -> bool {
+    let (_, plain) = phrase_words(text);
+    let forms = name_forms(name);
+    plain.iter().any(|w| forms.contains(w))
+}
+
 pub fn intent(text: &str) -> Option<Intent> {
     if let Some(rest) = message(text) {
         return Some(Intent::Message(rest));
@@ -803,6 +974,20 @@ pub async fn cancel_alice(address: SocketAddr) -> io::Result<()> {
     // Native CLI 'c': AliceCapabilityMethod kind 3, cancel the conversation.
     send_native(address, rpc("AliceCapability", 8, &[8, 3])).await
 }
+/// Has Alice listen from this moment, as after her button: AliceCapabilityMethod kind 2,
+/// START_CONVERSATION, the frame the stock `maind --cli` sends.
+pub async fn start_conversation(address: SocketAddr) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        let mut socket = TcpStream::connect(address).await?;
+        socket.write_all(&rpc("AliceCapability", 8, &[8, 2])).await?;
+        // Kept open until her first state message (or a moment), so the call is surely read.
+        let mut sink = [0u8; 512];
+        let _ = tokio::time::timeout(Duration::from_millis(500), socket.read(&mut sink)).await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native command timeout"))?
+}
 /// Has Alice read `text` aloud in her own voice (AliceCapabilityMethod START_VOCALIZE).
 pub async fn say(address: SocketAddr, text: &str) -> io::Result<()> {
     // Closing the connection right after the request seems to cancel the speech with it, so
@@ -954,6 +1139,14 @@ async fn read_events(
             eprintln!("voice: alice state {state}");
             if state == 1 {
                 warm.notify_one(); // LISTENING: a request may follow
+                // In a conversation the phrase coming is most likely for the agent.
+                if asks
+                    .talk()
+                    .is_some_and(|(_, talk)| talk != crate::asks::Talk::Off)
+                    && asks.warm(true)
+                {
+                    eprintln!("voice: listening in a conversation; the bot gets ready");
+                }
             }
         }
         if let Some(busy) = alice_busy(&data) {
@@ -964,12 +1157,17 @@ async fn read_events(
             }
             was_busy = busy;
         }
-        // "узнай" while the phrase goes on: the bot can get ready before it is over.
-        if let Some(text) = heard_so_far(&data)
-            && asking(text)
-            && asks.warm()
-        {
-            eprintln!("voice: «узнай» heard early; the bot gets ready");
+        // "узнай" (or the agent's name) while the phrase goes on: the bot can get ready before
+        // it is over.
+        if let Some(text) = heard_so_far(&data) {
+            if asking(text) && asks.warm(false) {
+                eprintln!("voice: «узнай» heard early; the bot gets ready");
+            } else if let Some((name, crate::asks::Talk::Off)) = asks.talk()
+                && calling(text, &name)
+                && asks.warm(true)
+            {
+                eprintln!("voice: the agent's name heard early; the bot gets ready");
+            }
         }
         if let Some((request, text)) = recognized(&data)
             && !seen.contains(&request)
@@ -981,7 +1179,19 @@ async fn read_events(
             if native_volume_request(&text) {
                 ducking.volume.native_command();
             }
-            let intent = intent(&text);
+            let talk = asks.talk();
+            let talking = talk
+                .as_ref()
+                .map_or(Talking::Aside, |(name, talk)| talking(&text, name, *talk));
+            let intent = match talking {
+                Talking::Talk(kind, said) => Some(Intent::Talk(kind, said)),
+                Talking::Over => {
+                    asks.end_talk();
+                    eprintln!("voice: a command; the conversation is over");
+                    intent(&text)
+                }
+                Talking::Aside => intent(&text),
+            };
             eprintln!("voice: heard '{text}' -> {intent:?}");
             if let Some(intent) = intent {
                 let _ = sender.try_send(Event {
@@ -1054,6 +1264,152 @@ mod tests {
         assert_eq!(objects, ["AliceCapability", "PlaybackControlCapability"]);
         prepare_playback(None, true).await.unwrap();
     }
+    /// The frame the stock `maind --cli` sends for START_CONVERSATION, byte for byte (aliced
+    /// silently ignores a frame that is off by a field).
+    #[tokio::test]
+    async fn alice_is_made_to_listen_with_the_stock_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut frame = vec![0u8; 32];
+            socket.read_exact(&mut frame).await.unwrap();
+            frame
+        });
+        start_conversation(address).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        let stock: Vec<u8> = (0..64)
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"1c000000e20f153a0f416c6963654361706162696c69747942020802e80fd201"[i..i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(frame, stock);
+        // Nobody there: an error, quickly.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = gone.local_addr().unwrap();
+        drop(gone);
+        assert!(start_conversation(address).await.is_err());
+    }
+
+    #[test]
+    fn a_name_is_heard_in_all_its_forms() {
+        assert_eq!(name_forms("витя"), ["витя", "вити", "вите", "витю", "витей", "витею"]);
+        assert!(name_forms("маша").contains(&"машу".to_owned()));
+        assert!(name_forms("олег").contains(&"олегом".to_owned()));
+        assert!(name_forms("алексей").contains(&"алексея".to_owned()));
+        assert!(name_forms("игорь").contains(&"игорем".to_owned()));
+        assert!(name_forms("джарвис").contains(&"джарвиса".to_owned()));
+        assert_eq!(name_forms("лео"), ["лео"]);
+        // "витамины" is not Витя.
+        assert!(!calling("какие витамины полезны", "витя"));
+        assert!(calling("позови витю", "витя"));
+    }
+
+    #[test]
+    fn the_agent_is_called_by_its_name() {
+        use crate::asks::{Kind, Talk};
+        let off = |text| talking(text, "витя", Talk::Off);
+        let start = |q: &str| Talking::Talk(Kind::Start, q.to_owned());
+        for text in [
+            "Алиса, позови Витю",
+            "позови витю",
+            "Витя",
+            "Алиса, Витя!",
+            "Витя, давай поговорим",
+            "давай поговорим с Витей",
+            "хочу поговорить с Витей",
+            "Витя, ты тут?",
+            "привет, Витя",
+            "где Витя",
+            "а Витя, привет",
+        ] {
+            assert_eq!(off(text), start(""), "{text}");
+        }
+        assert_eq!(off("Алиса, Витя, почему небо синее?"), start("почему небо синее"));
+        assert_eq!(off("Витя: а что едят ежики"), start("а что едят ежики"));
+        // A mention is no call; nor is anything else.
+        for text in [
+            "включи Машу и Медведя",
+            "какие витамины полезны",
+            "почему небо синее",
+            "включи музыку",
+            "пока",
+            "",
+        ] {
+            assert_eq!(off(text), Talking::Aside, "{text}");
+        }
+        assert_eq!(talking("включи Машу и Медведя", "маша", Talk::Off), Talking::Aside);
+        assert_eq!(talking("позови Машу", "маша", Talk::Off), start(""));
+    }
+
+    #[test]
+    fn a_conversation_goes_on_without_alices_name_until_a_goodbye_or_a_command() {
+        use crate::asks::{Kind, Talk};
+        let on = |text| talking(text, "витя", Talk::On);
+        let say = |q: &str| Talking::Talk(Kind::Say, q.to_owned());
+        assert_eq!(on("а почему небо синее?"), say("а почему небо синее"));
+        assert_eq!(on("Алиса, а почему трава зелёная"), say("а почему трава зелёная"));
+        assert_eq!(on("расскажи про динозавров"), say("расскажи про динозавров"));
+        assert_eq!(on("Витя, а ты кто?"), say("Витя, а ты кто"));
+        assert_eq!(on("спасибо"), say("спасибо"));
+        assert_eq!(on("давай поиграем в загадки"), say("давай поиграем в загадки"));
+        assert_eq!(on("сыграй со мной в города"), say("сыграй со мной в города"));
+        assert_eq!(on("узнай, сколько живут черепахи"), say("сколько живут черепахи"));
+        assert_eq!(on("пока пока пока"), say("пока пока пока"), "not a goodbye we know");
+        for text in [
+            "пока",
+            "Пока, Витя!",
+            "ладно, всё, пока",
+            "всё",
+            "всё, спасибо",
+            "спасибо, пока",
+            "хватит",
+            "стоп",
+            "давай закончим",
+            "до свидания",
+            "спокойной ночи, Витя",
+        ] {
+            assert!(
+                matches!(on(text), Talking::Talk(Kind::Bye, _)),
+                "{text}: {:?}",
+                on(text)
+            );
+        }
+        for text in [
+            "включи музыку",
+            "включи Сплин",
+            "следующий трек",
+            "пауза",
+            "что играет",
+            "выключи свет",
+            "включи мультик",
+            "найди рецепт блинов",
+            "передай маме, что я поел",
+        ] {
+            assert_eq!(on(text), Talking::Over, "{text}");
+        }
+        for text in ["громче", "тише", "сделай громче", "", "Алиса"] {
+            assert_eq!(on(text), Talking::Aside, "{text}");
+        }
+        // Called by a wake word of its own: the phrase starts the conversation.
+        assert_eq!(
+            talking("давай поговорим", "витя", Talk::Called),
+            Talking::Talk(Kind::Start, "давай поговорим".into())
+        );
+        assert_eq!(
+            talking("почему небо синее", "витя", Talk::Called),
+            Talking::Talk(Kind::Start, "почему небо синее".into())
+        );
+    }
+
     #[test]
     fn native_volume_commands_are_distinct_from_music_and_questions() {
         for text in [
