@@ -3,7 +3,7 @@ use crate::{
     bypass::Handle,
     config,
     mixer::{DeviceMixer, from_percent, percent},
-    player::VoiceHandle,
+    player::{StreamEnd, VoiceHandle},
     soundcloud::{Client, Track, clean_token},
     voice::{self, Event, Intent},
 };
@@ -37,6 +37,8 @@ pub struct Context {
     pub asks: Arc<crate::asks::Asks>,
     /// Where Alice reads `SAY` text aloud; None when speech is off.
     pub speaker: Option<std::net::SocketAddr>,
+    /// Where Alice is made to listen (a conversation goes on, `TALK`); None without voice.
+    pub alice: Option<std::net::SocketAddr>,
     pub guard: Arc<crate::audio_guard::AudioGuard>,
 }
 
@@ -152,31 +154,84 @@ async fn session(
 const STREAM_MAX: std::time::Duration = std::time::Duration::from_secs(180);
 /// A stream whose sender goes quiet for this long is over.
 const STREAM_READ_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Once all of a stream was taken, the audio thread plays what it still holds (64 chunks of a
+/// tenth of a second, and the card's buffer) and says so well within this.
+const STREAM_PLAYED_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `VOICESTREAM <rate>`, followed on the same connection by raw speech (s16le mono at `rate`)
-/// until the sender closes its side: plays while it arrives, with the music paused meanwhile.
+/// `VOICESTREAM <rate> [listen]`, followed on the same connection by raw speech (s16le mono at
+/// `rate`) until the sender closes its side: plays while it arrives, with the music paused
+/// meanwhile, and answers once it has played (or was cut short). `listen`: an answer of a
+/// conversation (see `asks`); Alice listens again once it has played to its end.
 async fn voice_stream(
     argument: &str,
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     context: &Context,
 ) -> Result<String, String> {
-    let rate: u32 = argument
+    let (rate, flags) = argument.split_once(' ').unwrap_or((argument, ""));
+    let rate: u32 = rate
         .parse()
-        .map_err(|_| "voicestream takes a sample rate: VOICESTREAM 24000".to_owned())?;
-    let (chunks, outcome) = context.voice.stream(rate)?;
-    let samples = pump(reader, &chunks, rate).await.map_err(|e| {
-        // The audio thread let go of it: say why (cut short, or the card failed).
-        if e == STREAM_CUT {
-            let why = outcome.lock().unwrap().clone();
-            format!("voicestream: {}", why.unwrap_or_else(|| "cut short".into()))
-        } else {
-            e
+        .map_err(|_| "voicestream takes a sample rate: VOICESTREAM 24000 [listen]".to_owned())?;
+    let listen = flags.split_whitespace().any(|f| f.eq_ignore_ascii_case("listen"));
+    let (chunks, ended) = context.voice.stream(rate)?;
+    context.asks.speaking();
+    let pumped = pump(reader, &chunks, rate).await;
+    // The speech ends after what was sent; the audio thread tells how it went once it is done.
+    drop(chunks);
+    let end = tokio::time::timeout(STREAM_PLAYED_WITHIN, ended)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| StreamEnd::Failed("the player did not finish the speech".into()));
+    let spoken = match &end {
+        StreamEnd::Played { .. } => crate::asks::Spoken::Played { listen },
+        StreamEnd::Cut(_) => crate::asks::Spoken::Cut,
+        StreamEnd::Failed(_) => crate::asks::Spoken::Failed,
+    };
+    if context.asks.spoken(spoken)
+        && let (Some(alice), StreamEnd::Played { left_ms, .. }) = (context.alice, &end)
+    {
+        listen_again(alice, *left_ms);
+    }
+    match (pumped, end) {
+        // Read trouble or a stream too long: the reason is the stream's, not the player's.
+        (Err(e), _) if e != STREAM_CUT => Err(e),
+        (_, StreamEnd::Played { samples, .. }) => Ok(format!(
+            "voicestream {:.1} s",
+            samples as f64 / f64::from(rate)
+        )),
+        (_, StreamEnd::Cut(why)) => Err(format!("{STREAM_CUT}: {why}")),
+        (_, StreamEnd::Failed(e)) => Err(format!("voicestream: failed: {e}")),
+    }
+}
+
+/// The conversation goes on: once the answer's last words have left the card and the repeated
+/// cancels of Alice's own answer are over, she listens again without being called.
+fn listen_again(alice: std::net::SocketAddr, left_ms: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(left_ms.min(1000))).await;
+        voice::after_cancels().await;
+        match voice::start_conversation(alice).await {
+            Ok(()) => eprintln!("voice: the conversation goes on; Alice listens again"),
+            Err(e) => eprintln!("voice: could not have Alice listen again: {e}"),
         }
-    })?;
-    Ok(format!(
-        "voicestream {:.1} s",
-        samples as f64 / f64::from(rate)
-    ))
+    });
+}
+
+/// `TALK`: has Alice listen now, and when the bot holds conversations, makes what is said
+/// next the start of one — for a wake word of its own ("Витя") or a button.
+fn talk(context: &Context) -> Result<String, String> {
+    let alice = context.alice.ok_or("voice is off")?;
+    let called = context.asks.call();
+    tokio::spawn(async move {
+        if let Err(e) = voice::start_conversation(alice).await {
+            eprintln!("voice: could not have Alice listen: {e}");
+        }
+    });
+    Ok(if called {
+        "talk: listening for the bot's agent".into()
+    } else {
+        "talk: listening (no bot holds conversations: Alice answers)".into()
+    })
 }
 
 /// What `pump` returns when the audio thread no longer takes the stream.
@@ -328,22 +383,25 @@ async fn handle(
         "VOICE" if !argument.is_empty() => context.voice.play_file(argument),
         "VOICE" => Err("voice takes a file path".into()),
         "MESSAGES" => Ok(context.mailbox.collect()),
-        // `QUESTIONS <ms> <topics>`: a long poll for "узнай …" questions; see `asks`.
+        // `QUESTIONS <ms> [chat=<name>] [ask=0] <topics>`: a long poll for "узнай …" questions
+        // and conversation phrases; see `asks`.
         "QUESTIONS" => {
-            let (wait, skip) = argument.split_once(' ').unwrap_or((argument, ""));
-            let wait: u64 = wait
-                .parse()
-                .map_err(|_| "questions takes a wait in ms, then *, - or topics".to_owned())?;
-            let skip = crate::asks::parse_skip(skip);
+            let (wait, wanted) = argument.split_once(' ').unwrap_or((argument, ""));
+            let wait: u64 = wait.parse().map_err(|_| {
+                "questions takes a wait in ms, then [chat=<name>] [ask=0] and *, - or topics"
+                    .to_owned()
+            })?;
+            let wanted = crate::asks::parse_wanted(wanted);
             Ok(context
                 .asks
-                .collect(std::time::Duration::from_millis(wait), skip)
+                .collect(std::time::Duration::from_millis(wait), wanted)
                 .await)
         }
         "ASKOFF" => {
             context.asks.release();
             Ok("askoff".into())
         }
+        "TALK" => talk(context),
         "SAY" if !argument.is_empty() => say(context, argument),
         "SAY" => Err("say takes the text".into()),
         "JUMP" => match argument.parse::<usize>() {
