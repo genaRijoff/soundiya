@@ -1,3 +1,4 @@
+mod asks;
 mod audio_guard;
 mod bypass;
 mod config;
@@ -377,6 +378,8 @@ struct App {
     messages: mpsc::UnboundedSender<Message>,
     /// "передай …" phrases for the Telegram bot.
     mailbox: Arc<mailbox::Mailbox>,
+    /// "узнай …" questions waiting for the Telegram bot (`QUESTIONS`).
+    asks: Arc<asks::Asks>,
     state_dir: PathBuf,
     queue: Vec<Track>,
     index: usize,
@@ -404,9 +407,11 @@ impl App {
         self.generation != 0
     }
 
-    /// Alice started listening: a request may follow, so get the connection and, for
-    /// "дальше", the next track's link ready while the phrase is still being said.
+    /// Alice started listening: a request may follow, so stop our speech and get the
+    /// connection and, for "дальше", the next track's link ready while the phrase is said.
     fn listening(&self) {
+        // Whatever we are saying (a voice message, an answer) gives way to the new request.
+        self.player.hush();
         let client = self.client.clone();
         tokio::spawn(async move { client.warm().await });
         self.prefetch_next();
@@ -728,6 +733,18 @@ impl App {
             }
             return;
         }
+        // The same for a question: the bot answers it; a topic left to her stays with Alice.
+        if let Intent::Ask(question) = &event.intent {
+            match self.asks.take(question) {
+                asks::Take::Taken => {
+                    self.silence(from_voice);
+                    eprintln!("voice: question for the bot");
+                }
+                asks::Take::Skipped => eprintln!("voice: a question for Alice herself"),
+                asks::Take::NoBot => {}
+            }
+            return;
+        }
         if self.handed_over {
             if from_voice || matches!(event.intent, Intent::Toggle) {
                 match event.intent {
@@ -874,7 +891,8 @@ impl App {
             | Intent::SleepIn(_)
             | Intent::CancelSleep
             | Intent::Jump(_)
-            | Intent::Message(_) => {}
+            | Intent::Message(_)
+            | Intent::Ask(_) => {}
         }
     }
 
@@ -971,8 +989,16 @@ async fn daemon(options: Options) -> Result<(), String> {
     let voice_enabled = options.voice && config.voice && native.is_some();
     // Alice starts listening: the main loop prepares what the coming request will need.
     let listening = Arc::new(tokio::sync::Notify::new());
+    let asks = Arc::new(asks::Asks::default());
     if voice_enabled && let Some(address) = native {
-        tokio::spawn(voice::watch(sender.clone(), ducking.clone(), guard.clone(), listening.clone(), address));
+        tokio::spawn(voice::watch(
+            sender.clone(),
+            ducking.clone(),
+            guard.clone(),
+            listening.clone(),
+            asks.clone(),
+            address,
+        ));
     }
     if let Some(address) = native {
         let guard = guard.clone();
@@ -994,6 +1020,7 @@ async fn daemon(options: Options) -> Result<(), String> {
         state_dir: options.state_dir.clone(),
         voice: player.voice_handle(),
         mailbox: mailbox.clone(),
+        asks: asks.clone(),
         speaker: native.filter(|_| config.speech),
         guard: guard.clone(),
     });
@@ -1014,6 +1041,7 @@ async fn daemon(options: Options) -> Result<(), String> {
         native,
         messages,
         mailbox,
+        asks,
         state_dir: options.state_dir.clone(),
         queue: Vec::new(),
         index: 0,
