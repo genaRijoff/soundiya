@@ -48,6 +48,9 @@ pub enum Intent {
     /// "передай Маше, что я буду через час": the rest of the phrase as said, for the
     /// Telegram bot (see `mailbox`); Alice keeps it when no bot collects.
     Message(String),
+    /// "узнай, сколько лететь до Луны": the question as said, for the bot to answer (see
+    /// `asks`); Alice keeps it when no bot asks or the topic is hers.
+    Ask(String),
 }
 pub struct Event {
     pub intent: Intent,
@@ -387,9 +390,11 @@ const MESSAGE_TRIGGERS: &[&[&str]] = &[
     &["передай"],
 ];
 
-/// "Алиса, передай пожалуйста Маше, что я буду через час" -> "Маше, что я буду через час":
-/// the rest of the phrase exactly as recognized, at least a name and a word.
-pub fn message(text: &str) -> Option<String> {
+/// "Алиса, узнай …": longest first.
+const ASK_TRIGGERS: &[&[&str]] = &[&["узнайте"], &["узнай"], &["узнать"]];
+
+/// The words of a phrase with where each starts, and the same words in plain lower case.
+fn phrase_words(text: &str) -> (Vec<(usize, &str)>, Vec<String>) {
     let mut words: Vec<(usize, &str)> = Vec::new();
     let mut start = None;
     for (i, c) in text.char_indices() {
@@ -412,6 +417,11 @@ pub fn message(text: &str) -> Option<String> {
                 .replace('ё', "е")
         })
         .collect();
+    (words, plain)
+}
+
+/// Where the words after one of `triggers` begin, the fillers around it skipped.
+fn after_trigger(plain: &[String], triggers: &[&[&str]]) -> Option<usize> {
     let skip = |mut i: usize| {
         while plain
             .get(i)
@@ -422,23 +432,57 @@ pub fn message(text: &str) -> Option<String> {
         i
     };
     let at = skip(0);
-    let trigger = MESSAGE_TRIGGERS.iter().find(|t| {
+    let trigger = triggers.iter().find(|t| {
         t.iter()
             .enumerate()
             .all(|(k, word)| plain.get(at + k).is_some_and(|w| w == word))
     })?;
-    let first = skip(at + trigger.len());
+    Some(skip(at + trigger.len()))
+}
+
+/// The phrase from word `first` on, exactly as recognized, without the closing punctuation.
+fn rest_of(text: &str, words: &[(usize, &str)], first: usize) -> String {
+    text[words[first].0..]
+        .trim_end_matches(|c: char| c.is_whitespace() || ".!?".contains(c))
+        .to_owned()
+}
+
+/// "Алиса, передай пожалуйста Маше, что я буду через час" -> "Маше, что я буду через час":
+/// the rest of the phrase exactly as recognized, at least a name and a word.
+pub fn message(text: &str) -> Option<String> {
+    let (words, plain) = phrase_words(text);
+    let first = after_trigger(&plain, MESSAGE_TRIGGERS)?;
     if words.len() < first + 2 {
         return None;
     }
-    let rest =
-        text[words[first].0..].trim_end_matches(|c: char| c.is_whitespace() || ".!?".contains(c));
-    Some(rest.to_owned())
+    Some(rest_of(text, &words, first))
+}
+
+/// "Алиса, узнай, сколько лететь до Луны?" -> "сколько лететь до Луны": the question exactly
+/// as recognized, at least one word.
+pub fn ask(text: &str) -> Option<String> {
+    let (words, plain) = phrase_words(text);
+    let first = after_trigger(&plain, ASK_TRIGGERS)?;
+    if words.len() < first + 1 {
+        return None;
+    }
+    let question = rest_of(text, &words, first);
+    let question = question.trim_start_matches(|c: char| c.is_whitespace() || ",:—-".contains(c));
+    (!question.is_empty()).then(|| question.to_owned())
+}
+
+/// The phrase heard so far starts with "узнай": a question is being said.
+fn asking(text: &str) -> bool {
+    let (_, plain) = phrase_words(text);
+    after_trigger(&plain, ASK_TRIGGERS).is_some()
 }
 
 pub fn intent(text: &str) -> Option<Intent> {
     if let Some(rest) = message(text) {
         return Some(Intent::Message(rest));
+    }
+    if let Some(question) = ask(text) {
+        return Some(Intent::Ask(question));
     }
     let text = normalize(text);
     if text.is_empty() || LIKES.contains(&text.as_str()) {
@@ -715,6 +759,19 @@ fn recognized(data: &[u8]) -> Option<(String, String)> {
     }
     Some((request.to_owned(), text.to_owned()))
 }
+/// What Alice has recognized so far while she still listens, final or not: enough to tell
+/// that a question for the bot is being said before the phrase is over.
+fn heard_so_far(data: &[u8]) -> Option<&str> {
+    if number(data, 253) != Some(3) {
+        return None;
+    }
+    let state = bytes(data, 252)?;
+    if number(state, 1) != Some(1) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes(bytes(state, 15)?, 1)?).ok()?;
+    (!text.is_empty() && text.len() <= 512).then_some(text)
+}
 fn put_var(out: &mut Vec<u8>, mut v: u64) {
     while v >= 128 {
         out.push((v as u8 & 127) | 128);
@@ -789,13 +846,53 @@ pub async fn pause_native(address: SocketAddr) -> io::Result<()> {
 /// The repeats below land 0.6 s and 1.5 s after the first cancel; anything Alice should say
 /// afterwards has to wait for this long.
 pub const CANCELS_DONE: Duration = Duration::from_millis(1900);
+/// How long after the last repeated cancel Alice may be given something to say.
+const AFTER_CANCELS: Duration = Duration::from_millis(400);
+/// Repeated cancels still on their way, and when the last of them was sent.
+struct Cancels {
+    pending: u32,
+    last: Option<std::time::Instant>,
+}
+static CANCELS: std::sync::Mutex<Cancels> = std::sync::Mutex::new(Cancels {
+    pending: 0,
+    last: None,
+});
 fn cancel_again(address: SocketAddr) {
+    CANCELS.lock().unwrap().pending += 1;
     tokio::spawn(async move {
         for delay in [600, 900] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
             let _ = cancel_alice(address).await;
         }
+        let mut cancels = CANCELS.lock().unwrap();
+        cancels.pending -= 1;
+        cancels.last = Some(std::time::Instant::now());
     });
+}
+/// Waits until Alice may speak without a repeated cancel cutting her off: right away when no
+/// cancel was sent lately, otherwise only for the rest of that window rather than all of
+/// `CANCELS_DONE` (an answer that took a while to prepare then follows at once).
+pub async fn after_cancels() {
+    after_cancels_in(&CANCELS).await;
+}
+async fn after_cancels_in(cancels: &std::sync::Mutex<Cancels>) {
+    let since = std::time::Instant::now();
+    loop {
+        let wait = {
+            let cancels = cancels.lock().unwrap();
+            (cancels.pending == 0).then(|| {
+                cancels.last.map_or(Duration::ZERO, |last| {
+                    (last + AFTER_CANCELS).saturating_duration_since(std::time::Instant::now())
+                })
+            })
+        };
+        match wait {
+            Some(wait) => return tokio::time::sleep(wait).await,
+            // A cancel task cannot take longer than its sleeps and two timeouts; never wait more.
+            None if since.elapsed() > CANCELS_DONE * 2 => return,
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }
 /// Silences Alice and the station's own player before this receiver starts a track.
 pub async fn prepare_playback(address: Option<SocketAddr>, from_voice: bool) -> io::Result<()> {
@@ -834,6 +931,7 @@ async fn read_events(
     ducking: &crate::ducking::Ducking,
     guard: &crate::audio_guard::AudioGuard,
     warm: &tokio::sync::Notify,
+    asks: &crate::asks::Asks,
     seen: &mut VecDeque<String>,
 ) -> io::Result<()> {
     let mut data = Vec::with_capacity(4096);
@@ -866,6 +964,13 @@ async fn read_events(
             }
             was_busy = busy;
         }
+        // "узнай" while the phrase goes on: the bot can get ready before it is over.
+        if let Some(text) = heard_so_far(&data)
+            && asking(text)
+            && asks.warm()
+        {
+            eprintln!("voice: «узнай» heard early; the bot gets ready");
+        }
         if let Some((request, text)) = recognized(&data)
             && !seen.contains(&request)
         {
@@ -896,6 +1001,7 @@ pub async fn watch(
     ducking: Arc<crate::ducking::Ducking>,
     guard: Arc<crate::audio_guard::AudioGuard>,
     warm: Arc<tokio::sync::Notify>,
+    asks: Arc<crate::asks::Asks>,
     address: SocketAddr,
 ) {
     let mut seen: VecDeque<String> = VecDeque::new();
@@ -903,7 +1009,7 @@ pub async fn watch(
         let result: io::Result<()> = async {
             let mut socket = TcpStream::connect(address).await?;
             eprintln!("voice: connected to native Alice events");
-            read_events(&mut socket, &sender, &ducking, &guard, &warm, &mut seen).await
+            read_events(&mut socket, &sender, &ducking, &guard, &warm, &asks, &mut seen).await
         }
         .await;
         ducking.set_busy(false);
@@ -969,6 +1075,101 @@ mod tests {
         ] {
             assert!(!native_volume_request(text), "{text}");
         }
+    }
+    #[test]
+    fn questions_for_the_bot_keep_the_words_as_said() {
+        for (phrase, question) in [
+            ("Алиса, узнай, сколько лететь до Луны?", Some("сколько лететь до Луны")),
+            ("узнай пожалуйста почему небо голубое", Some("почему небо голубое")),
+            ("Алиса, можешь узнать: кто написал «Войну и мир»", Some("кто написал «Войну и мир»")),
+            ("Узнайте — который час в Токио.", Some("который час в Токио")),
+            ("а ну узнай погоду", Some("погоду")),
+            ("узнай", None),
+            ("Алиса, узнай пожалуйста", None),
+            ("узнать бы", Some("бы")),
+            ("я хочу узнать погоду", None),
+            ("включи узнай", None),
+            ("сколько лететь до Луны", None),
+        ] {
+            assert_eq!(ask(phrase).as_deref(), question, "{phrase}");
+        }
+        // "передай" comes first, and music commands are untouched.
+        assert_eq!(
+            intent("Алиса, узнай сколько до Луны"),
+            Some(Intent::Ask("сколько до Луны".into()))
+        );
+        assert_eq!(
+            intent("Алиса, передай Маше узнай погоду"),
+            Some(Intent::Message("Маше узнай погоду".into()))
+        );
+        assert_eq!(intent("включи Radiohead"), Some(Intent::Play("radiohead".into())));
+    }
+    #[test]
+    fn a_question_is_noticed_while_it_is_being_said() {
+        assert!(asking("Алиса узнай"));
+        assert!(asking("узнай сколько"));
+        assert!(!asking("узна"));
+        assert!(!asking("включи"));
+        let id = b"12345678-1234-1234-1234-123456789012";
+        let frame = |alice: u64, text: &[u8]| {
+            let mut asr = Vec::new();
+            put_bytes(&mut asr, 1, text);
+            put_number(&mut asr, 2, 0);
+            let mut state = Vec::new();
+            put_number(&mut state, 1, alice);
+            put_bytes(&mut state, 7, id);
+            put_bytes(&mut state, 15, &asr);
+            let mut msg = Vec::new();
+            put_bytes(&mut msg, 252, &state);
+            put_number(&mut msg, 253, 3);
+            msg
+        };
+        assert_eq!(heard_so_far(&frame(1, "узнай сколько".as_bytes())), Some("узнай сколько"));
+        // Only while she listens, and never something odd.
+        assert_eq!(heard_so_far(&frame(3, "узнай сколько".as_bytes())), None);
+        assert_eq!(heard_so_far(&frame(1, b"")), None);
+        assert_eq!(heard_so_far(&frame(1, &[0xff, 0xfe])), None);
+        assert_eq!(heard_so_far(&frame(1, &[b'a'; 513])), None);
+        let msg = frame(1, "узнай".as_bytes());
+        for n in 0..msg.len() {
+            assert_eq!(heard_so_far(&msg[..n]), None);
+        }
+    }
+    #[tokio::test]
+    async fn alice_speaks_once_the_repeated_cancels_are_done() {
+        // A table of its own: other tests send real cancels meanwhile.
+        static TABLE: std::sync::Mutex<Cancels> = std::sync::Mutex::new(Cancels {
+            pending: 0,
+            last: None,
+        });
+        // Nothing was cancelled lately: no wait at all.
+        let started = std::time::Instant::now();
+        after_cancels_in(&TABLE).await;
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // A repeat still on its way: wait for it, plus the margin.
+        TABLE.lock().unwrap().pending += 1;
+        let release = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut cancels = TABLE.lock().unwrap();
+            cancels.pending -= 1;
+            cancels.last = Some(std::time::Instant::now());
+        });
+        let started = std::time::Instant::now();
+        after_cancels_in(&TABLE).await;
+        let waited = started.elapsed();
+        release.await.unwrap();
+        assert!(waited >= Duration::from_millis(200) + AFTER_CANCELS - Duration::from_millis(20), "{waited:?}");
+        assert!(waited < Duration::from_millis(200) + AFTER_CANCELS + Duration::from_millis(300), "{waited:?}");
+        // Long after the last repeat: no wait.
+        TABLE.lock().unwrap().last = Some(std::time::Instant::now() - Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        after_cancels_in(&TABLE).await;
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // A stuck repeat never holds Alice back for more than twice the window.
+        TABLE.lock().unwrap().pending += 1;
+        let started = std::time::Instant::now();
+        after_cancels_in(&TABLE).await;
+        assert!(started.elapsed() < CANCELS_DONE * 2 + Duration::from_millis(200));
     }
     #[test]
     fn messages_for_the_bot_keep_the_words_as_said() {
