@@ -85,6 +85,15 @@ fn track_ids(argument: &str) -> Result<Vec<u64>, String> {
     Ok(ids)
 }
 
+/// `YTPLAYIDS id1,id2`: YouTube video ids, in the order to play them.
+fn video_ids(argument: &str) -> Result<Vec<String>, String> {
+    let ids: Vec<String> = argument.split(',').map(|id| id.trim().to_owned()).collect();
+    if ids.is_empty() || ids.len() > MAX_IDS || !ids.iter().all(|id| crate::youtube::valid_id(id)) {
+        return Err(format!("ytplayids takes 1 to {MAX_IDS} video ids: id1,id2"));
+    }
+    Ok(ids)
+}
+
 fn signed_in(context: &Context) -> Result<(), String> {
     if context.client.logged_in() {
         Ok(())
@@ -321,6 +330,15 @@ async fn handle(
         "YTPLAY" if !argument.is_empty() => send(sender, Intent::YouTube(argument.to_owned())),
         "YTPLAY" => Err("missing search query".into()),
         "YTLIKES" => send(sender, Intent::YouTubeLikes),
+        // The same as listings for the bot's panel, and its videos to play by id.
+        "YTFIND" if !argument.is_empty() => {
+            Ok(listing(&context.client.youtube.search(argument, 30).await?))
+        }
+        "YTFIND" => Err("missing search query".into()),
+        "YTLIKED" => Ok(listing(
+            &context.client.youtube.liked(crate::youtube::MAX_LIKED).await?,
+        )),
+        "YTPLAYIDS" => send(sender, Intent::YouTubeVideos(video_ids(argument)?)),
         "YTLOGIN" => context
             .client
             .youtube
@@ -476,7 +494,7 @@ fn volume_target(argument: &str, current: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pump, track_ids, volume_target};
+    use super::{pump, track_ids, video_ids, volume_target};
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -522,6 +540,18 @@ mod tests {
         }
         let many: Vec<String> = (1..=101).map(|n| n.to_string()).collect();
         assert!(track_ids(&many.join(",")).is_err());
+    }
+    #[test]
+    fn ytplayids_takes_a_bounded_list_of_video_ids() {
+        assert_eq!(
+            video_ids("dQw4w9WgXcQ, a_b-c123456"),
+            Ok(vec!["dQw4w9WgXcQ".to_owned(), "a_b-c123456".to_owned()])
+        );
+        for bad in ["", "short", "dQw4w9WgXcQ,", "dQw4w9WgXc!", "dQw4w9WgXcQ dQw4w9WgXcQ", "../../etc/pas"] {
+            assert!(video_ids(bad).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..101).map(|_| "dQw4w9WgXcQ".to_owned()).collect();
+        assert!(video_ids(&many.join(",")).is_err());
     }
     #[test]
     fn volume_takes_a_level_or_a_step() {
