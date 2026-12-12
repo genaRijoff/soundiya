@@ -7,6 +7,7 @@
 use crate::soundcloud::{Codec, Stream, Track};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -39,6 +40,11 @@ const MAX_REPLY: usize = 4 << 20;
 const VISITOR_FOR: Duration = Duration::from_secs(3600);
 /// Liked videos taken at most.
 pub const MAX_LIKED: usize = 200;
+/// Videos listed lately (searches, likes) are remembered, so the panel can play them by id;
+/// the memory starts over past this many.
+const REMEMBERED: usize = 500;
+/// `tracks` asks YouTube about at most this many videos it does not remember.
+const MAX_LOOKUPS: usize = 25;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Saved {
@@ -64,6 +70,8 @@ pub struct YouTube {
     saved: Mutex<Option<Saved>>,
     access: tokio::sync::Mutex<Option<(Instant, String)>>,
     login: Mutex<Login>,
+    /// Videos listed lately, by id.
+    listed: Mutex<HashMap<String, Track>>,
 }
 
 /// A YouTube video id: 11 characters of `[A-Za-z0-9_-]`.
@@ -163,6 +171,34 @@ fn video_track(video: &Value) -> Option<Track> {
         },
         duration_ms,
         thumbnail(&video["thumbnail"]["thumbnails"]),
+    ))
+}
+
+/// A video as the player describes it (`videoDetails`); live streams have no length to play to.
+fn video_details(data: &Value) -> Option<Track> {
+    let details = &data["videoDetails"];
+    let id = details["videoId"].as_str().filter(|id| valid_id(id))?;
+    if details["isLive"].as_bool() == Some(true) {
+        return None;
+    }
+    let seconds: u64 = details["lengthSeconds"].as_str()?.parse().ok()?;
+    if seconds == 0 {
+        return None;
+    }
+    let text = |field: &str| {
+        details[field]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("YouTube")
+            .to_owned()
+    };
+    Some(Track::from_youtube(
+        id.to_owned(),
+        text("title"),
+        text("author"),
+        seconds * 1000,
+        thumbnail(&details["thumbnail"]["thumbnails"]),
     ))
 }
 
@@ -408,6 +444,7 @@ impl YouTube {
             saved: Mutex::new(saved),
             access: tokio::sync::Mutex::default(),
             login: Mutex::default(),
+            listed: Mutex::default(),
         })
     }
 
@@ -476,6 +513,7 @@ impl YouTube {
             let data = self.post("search", WEB_AGENT, &body).await?;
             let found = search_results(&data, limit);
             if !found.is_empty() {
+                self.remember(&found);
                 return Ok(found);
             }
         }
@@ -498,8 +536,56 @@ impl YouTube {
         fresh().unwrap_or_default()
     }
 
+    fn remember(&self, tracks: &[Track]) {
+        let mut listed = self.listed.lock().unwrap();
+        if listed.len() + tracks.len() > REMEMBERED {
+            listed.clear();
+        }
+        for track in tracks {
+            if let Some(video) = &track.youtube {
+                listed.insert(video.clone(), track.clone());
+            }
+        }
+    }
+
+    /// These videos, in this order: from what was listed lately, or else as YouTube's player
+    /// describes them. Videos that cannot be played (gone, private) are left out.
+    pub async fn tracks(&self, videos: &[String]) -> Result<Vec<Track>, String> {
+        let mut tracks = Vec::new();
+        let mut lookups = 0;
+        let mut last_error = None;
+        for video in videos.iter().filter(|v| valid_id(v)) {
+            let known = self.listed.lock().unwrap().get(video).cloned();
+            match known {
+                Some(track) => tracks.push(track),
+                None if lookups < MAX_LOOKUPS => {
+                    lookups += 1;
+                    match self.player(video).await.and_then(|data| {
+                        video_details(&data).ok_or_else(|| "not a video to play".to_owned())
+                    }) {
+                        Ok(track) => tracks.push(track),
+                        Err(e) => last_error = Some(e),
+                    }
+                }
+                None => {}
+            }
+        }
+        if tracks.is_empty()
+            && let Some(e) = last_error
+        {
+            return Err(e);
+        }
+        self.remember(&tracks);
+        Ok(tracks)
+    }
+
     /// The audio of `video`: AAC in fragmented MP4, fetched in byte ranges.
     pub async fn stream(&self, video: &str) -> Result<Stream, String> {
+        aac_stream(&self.player(video).await?)
+    }
+
+    /// What YouTube's player (the one for Android VR) says about `video`.
+    async fn player(&self, video: &str) -> Result<Value, String> {
         if !valid_id(video) {
             return Err("not a YouTube video id".into());
         }
@@ -514,7 +600,7 @@ impl YouTube {
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-        aac_stream(&self.post("player", VR_AGENT, &body).await?)
+        self.post("player", VR_AGENT, &body).await
     }
 
     // ---- the sign-in ----
@@ -790,6 +876,7 @@ impl YouTube {
             }
             if !tracks.is_empty() {
                 eprintln!("youtube: {} liked videos ({playlist})", tracks.len());
+                self.remember(&tracks);
                 return Ok(tracks);
             }
         }
@@ -984,6 +1071,51 @@ mod tests {
             verification_url(&json!({})),
             "https://www.google.com/device"
         );
+    }
+
+    #[test]
+    fn the_player_describes_a_video_to_play_by_id() {
+        let data = json!({"videoDetails": {
+            "videoId": "dQw4w9WgXcQ", "title": " Песня ", "author": "Кино", "lengthSeconds": "212",
+            "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/s.jpg"}, {"url": "https://i.ytimg.com/l.jpg"}]},
+        }});
+        let track = video_details(&data).unwrap();
+        assert_eq!((track.title.as_str(), track.artist.as_str(), track.duration_ms), ("Песня", "Кино", 212_000));
+        assert_eq!(track.youtube.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(track.art, "https://i.ytimg.com/l.jpg");
+        assert_eq!(track.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        let live = json!({"videoDetails": {"videoId": "dQw4w9WgXcQ", "lengthSeconds": "0", "isLive": true}});
+        assert!(video_details(&live).is_none());
+        assert!(video_details(&json!({"videoDetails": {"videoId": "bad", "lengthSeconds": "5"}})).is_none());
+        assert!(video_details(&json!({})).is_none());
+    }
+
+    /// The panel plays videos it listed: they are remembered, with no request to YouTube.
+    #[test]
+    fn listed_videos_play_by_id_in_the_order_asked() {
+        let dir = std::env::temp_dir().join(format!("yt-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let youtube = YouTube::new(dir.clone()).unwrap();
+        let video = |id: &str, title: &str| {
+            Track::from_youtube(id.into(), title.into(), "A".into(), 1000, String::new())
+        };
+        youtube.remember(&[video("aaaaaaaaaaa", "один"), video("bbbbbbbbbbb", "два")]);
+        let played = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(youtube.tracks(&["bbbbbbbbbbb".into(), "bad id".into(), "aaaaaaaaaaa".into()]))
+            .unwrap();
+        let titles: Vec<&str> = played.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["два", "один"]);
+        // The memory starts over rather than growing without end.
+        let many: Vec<Track> = (0..REMEMBERED)
+            .map(|n| video(&format!("{n:0>11}"), "x"))
+            .collect();
+        youtube.remember(&many);
+        assert_eq!(youtube.listed.lock().unwrap().len(), REMEMBERED);
+        assert!(!youtube.listed.lock().unwrap().contains_key("aaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
