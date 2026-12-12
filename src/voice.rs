@@ -54,6 +54,10 @@ pub enum Intent {
     /// A phrase of a conversation with the bot's agent ("позови Витю", then anything that is
     /// not a command); see `talking`.
     Talk(crate::asks::Kind, String),
+    /// "включи на ютубе Сплин", "ютуб, Сплин": a YouTube search to play.
+    YouTube(String),
+    /// "включи мои лайки на ютубе", "включи ютуб": the signed-in user's liked videos.
+    YouTubeLikes,
 }
 pub struct Event {
     pub intent: Intent,
@@ -648,6 +652,53 @@ fn calling(text: &str, name: &str) -> bool {
     plain.iter().any(|w| forms.contains(w))
 }
 
+/// "ютуб" as Alice writes it down: "ютуб", "ютубе", "ютьюб", "YouTube".
+fn youtube_word(word: &str) -> bool {
+    ["ютуб", "ютюб", "ютьюб", "youtube"]
+        .iter()
+        .any(|w| word.starts_with(w))
+}
+/// What the user's liked videos are called with "ютуб" (or nothing at all: "включи ютуб").
+const YOUTUBE_LIKES: &[&str] = &[
+    "", "лайки", "мои лайки", "мои видео", "понравившееся", "понравившиеся", "то что мне понравилось",
+    "что мне понравилось", "мне понравилось", "любимое", "избранное", "мою музыку", "моя музыка",
+    "мои треки", "мои песни",
+];
+
+/// "включи на ютубе Сплин", "найди на YouTube фоновый джаз", "включи Сплин с ютуба",
+/// "ютуб, Сплин": a YouTube search; "включи мои лайки на ютубе", "включи ютуб": the liked
+/// videos. A command needs a verb or "ютуб" first, so "что такое ютуб" stays Alice's.
+fn youtube(text: &str) -> Option<Intent> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let at = words.iter().position(|w| youtube_word(w))?;
+    // "на/с/из/в/по ютубе" goes with it.
+    let from = if at > 0 && matches!(words[at - 1], "на" | "с" | "со" | "из" | "в" | "по") {
+        at - 1
+    } else {
+        at
+    };
+    let rest: Vec<&str> = words[..from]
+        .iter()
+        .chain(&words[at + 1..])
+        .copied()
+        .collect();
+    let rest = rest.join(" ");
+    let mut verbs = VERBS.to_vec();
+    verbs.extend(["найди", "найти", "открой", "поищи"]);
+    verbs.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let verb = verbs
+        .iter()
+        .find(|v| rest == **v || rest.strip_prefix(**v).is_some_and(|r| r.starts_with(' ')));
+    if verb.is_none() && at != 0 {
+        return None;
+    }
+    let query = verb.map_or(rest.as_str(), |v| &rest[v.len()..]).trim();
+    if YOUTUBE_LIKES.contains(&query) {
+        return Some(Intent::YouTubeLikes);
+    }
+    Some(Intent::YouTube(query.to_owned()))
+}
+
 pub fn intent(text: &str) -> Option<Intent> {
     if let Some(rest) = message(text) {
         return Some(Intent::Message(rest));
@@ -662,6 +713,9 @@ pub fn intent(text: &str) -> Option<Intent> {
     // "включи Сплин на Яндекс Музыке", "Яндекс музыка, включи ...": leave it to Alice.
     if text.split_whitespace().any(|w| w.starts_with("яндекс")) {
         return Some(Intent::Handover);
+    }
+    if let Some(intent) = youtube(&text) {
+        return Some(intent);
     }
     if let Some(intent) = sleep(&text).or_else(|| seek(&text)).or_else(|| repeat(&text)) {
         return Some(intent);
@@ -1408,6 +1462,33 @@ mod tests {
             talking("почему небо синее", "витя", Talk::Called),
             Talking::Talk(Kind::Start, "почему небо синее".into())
         );
+    }
+
+    #[test]
+    fn youtube_is_asked_for_by_name() {
+        let yt = |q: &str| Some(Intent::YouTube(q.to_owned()));
+        assert_eq!(intent("Алиса, включи на ютубе Сплин"), yt("сплин"));
+        assert_eq!(intent("включи на YouTube фоновый джаз"), yt("фоновый джаз"));
+        assert_eq!(intent("найди на ютубе фоновый джаз для работы"), yt("фоновый джаз для работы"));
+        assert_eq!(intent("поставь Сплин с ютуба"), yt("сплин"));
+        assert_eq!(intent("включи Кино из ютуба"), yt("кино"));
+        assert_eq!(intent("Ютуб, Сплин"), yt("сплин"));
+        assert_eq!(intent("ютуб включи кино группа крови"), yt("кино группа крови"));
+        assert_eq!(intent("включи песню про динозавров на ютубе"), yt("песню про динозавров"));
+        for likes in [
+            "включи мои лайки на ютубе",
+            "включи ютуб",
+            "включи на ютубе",
+            "поставь понравившееся с ютуба",
+            "ютуб лайки",
+            "ютуб",
+        ] {
+            assert_eq!(intent(likes), Some(Intent::YouTubeLikes), "{likes}");
+        }
+        // A question about YouTube is Alice's; plain "включи" stays SoundCloud.
+        assert_eq!(intent("что такое ютуб"), None);
+        assert_eq!(intent("кто создал youtube"), None);
+        assert_eq!(intent("включи Сплин"), Some(Intent::Play("сплин".into())));
     }
 
     #[test]
