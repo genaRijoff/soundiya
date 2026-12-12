@@ -339,6 +339,22 @@ async fn handle(
             &context.client.youtube.liked(crate::youtube::MAX_LIKED).await?,
         )),
         "YTPLAYIDS" => send(sender, Intent::YouTubeVideos(video_ids(argument)?)),
+        "YTSUBS" => Ok(listing(&context.client.youtube.subscriptions(crate::youtube::MAX_FEED).await?)),
+        "YTRECS" => Ok(listing(&context.client.youtube.recommended(crate::youtube::MAX_FEED).await?)),
+        "YTHISTORY" => Ok(listing(&context.client.youtube.history(crate::youtube::MAX_FEED).await?)),
+        "YTMIX" => Ok(listing(&context.client.youtube.mix(argument, crate::youtube::MAX_FEED).await?)),
+        "YTPLAYLISTS" => {
+            let playlists = context.client.youtube.playlists(50).await?;
+            Ok(serde_json::to_string(&playlists).unwrap_or_else(|_| "[]".to_owned()))
+        }
+        "YTPLAYLIST" => Ok(listing(
+            &context.client.youtube.playlist(argument, crate::youtube::MAX_LIKED).await?,
+        )),
+        "YTOPENPL" if crate::youtube::valid_playlist(argument) => {
+            send(sender, Intent::YouTubePlaylist(argument.to_owned()))
+        }
+        "YTOPENPL" => Err("ytopenpl takes a playlist id".into()),
+        "YTCHECK" => Ok(context.client.youtube.check().await),
         "YTLOGIN" => context
             .client
             .youtube
