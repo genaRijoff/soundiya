@@ -344,6 +344,8 @@ enum Fetch {
     YouTube(String),
     /// The signed-in user's liked YouTube videos.
     YouTubeLikes,
+    /// YouTube videos by id, in this order (the bot's panel).
+    YouTubeVideos(Vec<String>),
 }
 
 fn is_link(text: &str) -> bool {
@@ -654,12 +656,16 @@ impl App {
             self.native,
             self.messages.clone(),
         );
-        let youtube = matches!(what, Fetch::YouTube(_) | Fetch::YouTubeLikes);
+        let youtube = matches!(
+            what,
+            Fetch::YouTube(_) | Fetch::YouTubeLikes | Fetch::YouTubeVideos(_)
+        );
         tokio::spawn(async move {
             let _ = voice::prepare_playback(native, from_voice).await;
             let found: Result<Vec<Track>, String> = match what {
                 Fetch::YouTube(query) => client.youtube.search(&query, QUEUE).await,
                 Fetch::YouTubeLikes => client.youtube.liked(youtube::MAX_LIKED).await,
+                Fetch::YouTubeVideos(videos) => client.youtube.tracks(&videos).await,
                 Fetch::Playlist(name) => match client.playlist(&name, 100).await {
                     Ok(Some((title, tracks))) => {
                         eprintln!("playlist: {title} ({} tracks)", tracks.len());
@@ -845,6 +851,7 @@ impl App {
             }
             Intent::YouTube(query) => self.load(Fetch::YouTube(query), from_voice),
             Intent::YouTubeLikes => self.load(Fetch::YouTubeLikes, from_voice),
+            Intent::YouTubeVideos(videos) => self.load(Fetch::YouTubeVideos(videos), from_voice),
             Intent::NowPlaying if self.active() && self.speech => {
                 if let Some(track) = self.queue.get(self.index) {
                     self.silence(from_voice);
