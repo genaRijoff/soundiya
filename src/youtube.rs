@@ -14,12 +14,15 @@ use std::{
 
 const API: &str = "https://www.youtube.com/youtubei/v1";
 const OAUTH: &str = "https://www.youtube.com/o/oauth2";
-const DATA_API: &str = "https://www.googleapis.com/youtube/v3";
 const WEB_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0 Safari/537.36";
 const WEB_VERSION: &str = "2.20261112.01.00";
 const VR_VERSION: &str = "1.65.10";
 const VR_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
+/// The TV client the signed-in pages (the liked videos) are asked with.
+const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
+/// Pages of a playlist read at most.
+const MAX_PAGES: usize = 8;
 /// The YouTube TV app's OAuth client: public, the same in every TV and in YaJarvis; not a
 /// secret of anyone's.
 const TV_CLIENT_ID: &str =
@@ -90,30 +93,6 @@ fn clock_ms(text: &str) -> Option<u64> {
         total = total.checked_mul(60)?.checked_add(n)?;
     }
     Some(total * 1000)
-}
-
-/// ISO 8601 durations the Data API gives: "PT3M33S", "PT1H2M", "P1DT2H" → milliseconds.
-fn iso_ms(text: &str) -> Option<u64> {
-    let rest = text.strip_prefix('P')?;
-    let (mut total, mut number) = (0u64, String::new());
-    for c in rest.chars() {
-        match c {
-            'T' => {}
-            '0'..='9' => number.push(c),
-            unit => {
-                let n: u64 = number.parse().ok()?;
-                number.clear();
-                total += n * match unit {
-                    'D' => 86_400,
-                    'H' => 3_600,
-                    'M' => 60,
-                    'S' => 1,
-                    _ => return None,
-                };
-            }
-        }
-    }
-    number.is_empty().then_some(total * 1000)
 }
 
 /// The largest thumbnail of a list.
@@ -187,36 +166,149 @@ fn video_track(video: &Value) -> Option<Track> {
     ))
 }
 
-/// The liked videos of a Data API answer (`videos?myRating=like`).
-fn liked_results(data: &Value) -> Vec<Track> {
-    data["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = item["id"].as_str().filter(|id| valid_id(id))?;
-            let snippet = &item["snippet"];
-            let duration_ms = item["contentDetails"]["duration"]
-                .as_str()
-                .and_then(iso_ms)
-                .filter(|&ms| ms > 0)?;
-            let thumbnails = &snippet["thumbnails"];
-            let art = ["high", "medium", "default"]
+/// Finds a property anywhere below `value`.
+fn find<'a>(value: &'a Value, property: &str, depth: usize) -> Option<&'a Value> {
+    if depth > 16 {
+        return None;
+    }
+    match value {
+        Value::Object(fields) => fields
+            .get(property)
+            .or_else(|| fields.values().find_map(|v| find(v, property, depth + 1))),
+        Value::Array(items) => items.iter().find_map(|v| find(v, property, depth + 1)),
+        _ => None,
+    }
+}
+
+/// One video of a playlist page: the web's `playlistVideoRenderer` or the TV's `tileRenderer`
+/// (ads and non-video tiles left out). The length may be missing (0).
+fn playlist_track(name: &str, item: &Value) -> Option<Track> {
+    let (id, title, artist, length) = match name {
+        "tileRenderer" => {
+            let kind = item["contentType"].as_str().unwrap_or_default();
+            if !(kind.is_empty() || kind == "TILE_CONTENT_TYPE_VIDEO")
+                || find(item, "adBadgeViewModel", 0).is_some()
+            {
+                return None;
+            }
+            let id = find(item, "watchEndpoint", 0).and_then(|w| w["videoId"].as_str());
+            let title = find(item, "tileMetadataRenderer", 0).map(|m| label(&m["title"]));
+            let artist = find(item, "lineItemRenderer", 0).map(|l| label(&l["text"]));
+            let length =
+                find(item, "thumbnailOverlayTimeStatusRenderer", 0).map(|t| label(&t["text"]));
+            (
+                id,
+                title.unwrap_or_default(),
+                artist.unwrap_or_default(),
+                length.unwrap_or_default(),
+            )
+        }
+        _ => {
+            let artist = ["shortBylineText", "ownerText", "longBylineText"]
                 .iter()
-                .find_map(|size| thumbnails[size]["url"].as_str())
+                .map(|k| label(&item[k]))
+                .find(|a| !a.is_empty())
                 .unwrap_or_default();
-            Some(Track::from_youtube(
-                id.to_owned(),
-                snippet["title"].as_str().unwrap_or("YouTube").to_owned(),
-                snippet["channelTitle"]
+            (
+                item["videoId"].as_str(),
+                label(&item["title"]),
+                artist,
+                label(&item["lengthText"]),
+            )
+        }
+    };
+    let id = id.filter(|id| valid_id(id))?;
+    let title = title.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let art = find(item, "thumbnails", 0)
+        .map(thumbnail)
+        .unwrap_or_default();
+    Some(Track::from_youtube(
+        id.to_owned(),
+        title,
+        if artist.trim().is_empty() {
+            "YouTube".into()
+        } else {
+            artist.trim().to_owned()
+        },
+        clock_ms(&length).unwrap_or(0),
+        art,
+    ))
+}
+
+/// The videos of a playlist page (signed-in, as the TV gets it), in order.
+fn playlist_results(page: &Value, out: &mut Vec<Track>, limit: usize) {
+    fn walk(value: &Value, depth: usize, out: &mut Vec<Track>, limit: usize) {
+        if out.len() >= limit || depth > 24 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for name in [
+                    "playlistVideoRenderer",
+                    "tileRenderer",
+                    "videoRenderer",
+                    "gridVideoRenderer",
+                ] {
+                    if let Some(item) = map.get(name) {
+                        if let Some(track) = playlist_track(name, item)
+                            && !out.iter().any(|t| t.youtube == track.youtube)
+                        {
+                            out.push(track);
+                        }
+                        return;
+                    }
+                }
+                for (key, child) in map {
+                    // Menus and headers carry other videos (suggestions), not the list's own.
+                    if !matches!(
+                        key.as_str(),
+                        "menu" | "header" | "topbar" | "frameworkUpdates"
+                    ) {
+                        walk(child, depth + 1, out, limit);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, depth + 1, out, limit);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(page, 0, out, limit);
+}
+
+/// The token of a playlist page's next page.
+fn continuation(page: &Value) -> Option<String> {
+    fn walk(value: &Value, depth: usize) -> Option<String> {
+        if depth > 24 {
+            return None;
+        }
+        match value {
+            Value::Object(map) => {
+                let token = value["continuationItemRenderer"]["continuationEndpoint"]
+                    ["continuationCommand"]["token"]
                     .as_str()
-                    .unwrap_or("YouTube")
-                    .to_owned(),
-                duration_ms,
-                art.to_owned(),
-            ))
-        })
-        .collect()
+                    .or_else(|| value["nextContinuationData"]["continuation"].as_str())
+                    .filter(|t| !t.is_empty());
+                if let Some(token) = token {
+                    return Some(token.to_owned());
+                }
+                map.iter()
+                    .filter(|(key, _)| {
+                        !matches!(key.as_str(), "menu" | "header" | "navigationEndpoint")
+                    })
+                    .find_map(|(_, child)| walk(child, depth + 1))
+            }
+            Value::Array(items) => items.iter().find_map(|item| walk(item, depth + 1)),
+            _ => None,
+        }
+    }
+    walk(page, 0)
 }
 
 /// The AAC track of a player answer: a direct link to YouTube's media servers and its length.
@@ -300,10 +392,17 @@ impl YouTube {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
             .filter(|s| !s.refresh.is_empty());
+        let media = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .no_proxy()
+            // The media servers check that the audio is fetched by the player that asked for it.
+            .user_agent(VR_AGENT)
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             api: build(Some(Duration::from_secs(20)))?,
             // Audio bodies are long: no whole-request timeout.
-            media: build(None)?,
+            media,
             state_dir,
             visitor: Mutex::default(),
             saved: Mutex::new(saved),
@@ -527,7 +626,8 @@ impl YouTube {
                 Instant::now() + Duration::from_secs(expires.saturating_sub(60)),
                 access.to_owned(),
             ));
-            let name = self.account_name(access).await.unwrap_or_default();
+            // The name would need the Data API, off for the TV client: the bot says "аккаунт Google".
+            let name = String::new();
             let saved = Saved {
                 refresh: refresh.to_owned(),
                 name,
@@ -557,16 +657,6 @@ impl YouTube {
                 .map_err(|e| format!("youtube: {e}"))?;
         }
         std::fs::rename(&temporary, &path).map_err(|e| format!("youtube: {e}"))
-    }
-
-    async fn account_name(&self, access: &str) -> Result<String, String> {
-        let data = self
-            .data_api(access, "channels", &[("part", "snippet"), ("mine", "true")])
-            .await?;
-        Ok(data["items"][0]["snippet"]["title"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
     }
 
     /// Forgets the sign-in here (the access stays listed in the Google account until removed
@@ -647,21 +737,32 @@ impl YouTube {
         Err(format!("Google: {error}"))
     }
 
-    async fn data_api(
-        &self,
-        access: &str,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Value, String> {
+    /// A signed-in page, asked as the YouTube TV app asks it.
+    async fn browse(&self, access: &str, body: Value) -> Result<Value, String> {
+        let mut body = body;
+        body["context"] = json!({"client": {
+            "clientName": "TVHTML5", "clientVersion": TV_BROWSE_VERSION, "hl": "ru",
+            "platform": "TV", "deviceMake": "Samsung", "deviceModel": "SmartTV",
+        }});
         let response = self
             .api
-            .get(format!("{DATA_API}/{path}"))
-            .query(query)
+            .post(format!("{API}/browse?prettyPrint=false"))
+            .header(reqwest::header::USER_AGENT, TV_AGENT)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_BROWSE_VERSION)
+            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
             .bearer_auth(access)
+            .body(body.to_string())
             .send()
             .await
             .map_err(|e| format!("YouTube: {}", e.without_url()))?;
         let (status, value) = Self::read(response).await?;
+        if matches!(status.as_u16(), 401 | 403)
+            || value["responseContext"]["mainAppWebResponseContext"]["loggedOut"] == true
+        {
+            return Err("YouTube wants the sign-in again (the bot's /admin -> YouTube)".into());
+        }
         if !status.is_success() {
             let message = value["error"]["message"].as_str().unwrap_or_default();
             return Err(format!("YouTube: HTTP {status} {message}")
@@ -671,30 +772,28 @@ impl YouTube {
         Ok(value)
     }
 
-    /// The signed-in user's liked videos, newest first.
+    /// The signed-in user's liked videos (the "LL" playlist; YouTube Music's "LM" if that one
+    /// is empty), newest first.
     pub async fn liked(&self, limit: usize) -> Result<Vec<Track>, String> {
         let access = self.bearer().await?;
         let limit = limit.min(MAX_LIKED);
-        let mut tracks = Vec::new();
-        let mut page = String::new();
-        while tracks.len() < limit {
-            let mut query = vec![
-                ("part", "snippet,contentDetails"),
-                ("myRating", "like"),
-                ("maxResults", "50"),
-            ];
-            if !page.is_empty() {
-                query.push(("pageToken", &page));
+        for playlist in ["LL", "LM"] {
+            let mut tracks = Vec::new();
+            let mut body = json!({"browseId": format!("VL{playlist}")});
+            for _ in 0..MAX_PAGES {
+                let page = self.browse(&access, body).await?;
+                playlist_results(&page, &mut tracks, limit);
+                match continuation(&page) {
+                    Some(token) if tracks.len() < limit => body = json!({"continuation": token}),
+                    _ => break,
+                }
             }
-            let data = self.data_api(&access, "videos", &query).await?;
-            tracks.extend(liked_results(&data));
-            match data["nextPageToken"].as_str() {
-                Some(next) if !next.is_empty() => page = next.to_owned(),
-                _ => break,
+            if !tracks.is_empty() {
+                eprintln!("youtube: {} liked videos ({playlist})", tracks.len());
+                return Ok(tracks);
             }
         }
-        tracks.truncate(limit);
-        Ok(tracks)
+        Ok(Vec::new())
     }
 }
 
@@ -713,11 +812,6 @@ mod tests {
         assert_eq!(clock_ms("3:33"), Some(213_000));
         assert_eq!(clock_ms("1:02:03"), Some(3_723_000));
         assert_eq!(clock_ms("live"), None);
-        assert_eq!(iso_ms("PT3M33S"), Some(213_000));
-        assert_eq!(iso_ms("PT1H2M"), Some(3_720_000));
-        assert_eq!(iso_ms("P1DT2H"), Some(93_600_000));
-        assert_eq!(iso_ms("PT"), Some(0));
-        assert_eq!(iso_ms("3:33"), None);
         assert!(valid_id("dQw4w9WgXcQ"));
         assert!(!valid_id("dQw4w9WgXc") && !valid_id("dQw4w9WgXc/") && !valid_id(""));
     }
@@ -812,23 +906,64 @@ mod tests {
     }
 
     #[test]
-    fn liked_videos_come_from_the_data_api() {
-        let data = json!({"items": [
-            {"id": "aaaaaaaaaa1", "snippet": {"title": "Трек", "channelTitle": "Группа", "thumbnails": {"medium": {"url": "https://i.ytimg.com/m.jpg"}}}, "contentDetails": {"duration": "PT4M2S"}},
-            {"id": "liveliveli1", "snippet": {"title": "Эфир"}, "contentDetails": {"duration": "P0D"}},
-            {"id": "bad", "snippet": {}, "contentDetails": {"duration": "PT1M"}},
-        ]});
-        let liked = liked_results(&data);
-        assert_eq!(liked.len(), 1);
+    fn liked_videos_are_read_from_the_tv_and_web_playlist_pages() {
+        let tile = |id: &str, kind: &str| {
+            json!({"tileRenderer": {
+                "contentType": kind,
+                "header": {"tileHeaderRenderer": {
+                    "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/t.jpg"}]},
+                    "thumbnailOverlays": [{"thumbnailOverlayTimeStatusRenderer": {"text": {"simpleText": "4:02"}}}],
+                }},
+                "metadata": {"tileMetadataRenderer": {
+                    "title": {"simpleText": format!("Трек {id}")},
+                    "lines": [{"lineRenderer": {"items": [{"lineItemRenderer": {"text": {"runs": [{"text": "Группа"}]}}}]}}],
+                }},
+                "onSelectCommand": {"watchEndpoint": {"videoId": id}},
+            }})
+        };
+        let mut ad = tile("adadadadad1", "TILE_CONTENT_TYPE_VIDEO");
+        ad["tileRenderer"]["badge"] = json!({"adBadgeViewModel": {}});
+        let page = json!({
+            "contents": {"tvBrowseRenderer": {"content": {"tvSurfaceContentRenderer": {"content": {"gridRenderer": {"items": [
+                tile("aaaaaaaaaa1", "TILE_CONTENT_TYPE_VIDEO"),
+                tile("pppppppppp1", "TILE_CONTENT_TYPE_PLAYLIST"),
+                ad,
+                tile("bbbbbbbbbb2", ""),
+                {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "NEXT"}}}},
+            ]}}}}}},
+            "header": {"tileRenderer": tile("hhhhhhhhhh1", "")["tileRenderer"]},
+        });
+        let mut tracks = Vec::new();
+        playlist_results(&page, &mut tracks, 10);
+        let ids: Vec<_> = tracks.iter().map(|t| t.youtube.clone().unwrap()).collect();
+        assert_eq!(ids, ["aaaaaaaaaa1", "bbbbbbbbbb2"]);
         assert_eq!(
             (
-                liked[0].title.as_str(),
-                liked[0].artist.as_str(),
-                liked[0].duration_ms
+                tracks[0].title.as_str(),
+                tracks[0].artist.as_str(),
+                tracks[0].duration_ms
             ),
-            ("Трек", "Группа", 242_000)
+            ("Трек aaaaaaaaaa1", "Группа", 242_000)
         );
-        assert_eq!(liked[0].art, "https://i.ytimg.com/m.jpg");
+        assert_eq!(tracks[0].art, "https://i.ytimg.com/t.jpg");
+        assert_eq!(continuation(&page).as_deref(), Some("NEXT"));
+        // The web's page, with its continuation.
+        let web = json!({"contents": {"playlistVideoListRenderer": {"contents": [
+            {"playlistVideoRenderer": {"videoId": "cccccccccc3", "title": {"runs": [{"text": "Песня"}]},
+                "shortBylineText": {"runs": [{"text": "Канал"}]}, "lengthText": {"simpleText": "3:10"}}},
+        ], "continuations": [{"nextContinuationData": {"continuation": "MORE"}}]}}});
+        playlist_results(&web, &mut tracks, 10);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(
+            (tracks[2].artist.as_str(), tracks[2].duration_ms),
+            ("Канал", 190_000)
+        );
+        assert_eq!(continuation(&web).as_deref(), Some("MORE"));
+        // The limit holds; a page without more has no token.
+        let mut few = Vec::new();
+        playlist_results(&page, &mut few, 1);
+        assert_eq!(few.len(), 1);
+        assert_eq!(continuation(&json!({"contents": {}})), None);
     }
 
     #[test]
