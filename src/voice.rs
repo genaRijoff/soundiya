@@ -1100,14 +1100,18 @@ static CANCELS: std::sync::Mutex<Cancels> = std::sync::Mutex::new(Cancels {
 /// answer to the command just handled, never for a new phrase she was called for meanwhile.
 static LISTENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn cancel_again(address: SocketAddr) {
-    cancel_again_with(address, &LISTENS);
+    cancel_again_with(address, &LISTENS, &CANCELS);
 }
 /// The repeated cancels, unless Alice starts listening again before one is due: she was called
 /// anew ("Алиса, стоп" … "Алиса, …" right after), and that request is not to be cut off.
-fn cancel_again_with(address: SocketAddr, listens: &'static std::sync::atomic::AtomicU64) {
+fn cancel_again_with(
+    address: SocketAddr,
+    listens: &'static std::sync::atomic::AtomicU64,
+    table: &'static std::sync::Mutex<Cancels>,
+) {
     use std::sync::atomic::Ordering;
     let listening = listens.load(Ordering::Acquire);
-    CANCELS.lock().unwrap().pending += 1;
+    table.lock().unwrap().pending += 1;
     tokio::spawn(async move {
         for delay in [600, 900] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -1117,7 +1121,7 @@ fn cancel_again_with(address: SocketAddr, listens: &'static std::sync::atomic::A
             }
             let _ = cancel_alice(address).await;
         }
-        let mut cancels = CANCELS.lock().unwrap();
+        let mut cancels = table.lock().unwrap();
         cancels.pending -= 1;
         cancels.last = Some(std::time::Instant::now());
     });
@@ -1339,7 +1343,12 @@ mod tests {
     #[tokio::test]
     async fn a_new_phrase_is_not_cut_off_by_the_cancels_of_the_last_one() {
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        // Tables of its own: other tests send real cancels meanwhile.
         static OWN_LISTENS: AtomicU64 = AtomicU64::new(0);
+        static TABLE: std::sync::Mutex<Cancels> = std::sync::Mutex::new(Cancels {
+            pending: 0,
+            last: None,
+        });
         static CANCELLED: AtomicUsize = AtomicUsize::new(0);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1350,20 +1359,28 @@ mod tests {
                 CANCELLED.fetch_add(1, Ordering::SeqCst);
             }
         });
+        // Waits for a condition, without betting on how fast a busy machine runs the tasks.
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let since = std::time::Instant::now();
+            while !done() {
+                assert!(since.elapsed() < Duration::from_secs(5), "never happened: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let finished = || TABLE.lock().unwrap().pending == 0;
         // Nobody calls Alice meanwhile: both repeated cancels go.
-        cancel_again_with(address, &OWN_LISTENS);
-        tokio::time::sleep(Duration::from_millis(1800)).await;
-        assert_eq!(CANCELLED.load(Ordering::SeqCst), 2);
-        // She is called again after the first one: the second is not sent.
+        cancel_again_with(address, &OWN_LISTENS, &TABLE);
+        until("both repeats sent", || CANCELLED.load(Ordering::SeqCst) == 2 && finished()).await;
+        // She is called again after the first one (the second is due 0.9 s later): it is not sent.
         CANCELLED.store(0, Ordering::SeqCst);
-        cancel_again_with(address, &OWN_LISTENS);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert_eq!(CANCELLED.load(Ordering::SeqCst), 1);
+        cancel_again_with(address, &OWN_LISTENS, &TABLE);
+        until("the first repeat sent", || CANCELLED.load(Ordering::SeqCst) == 1).await;
         OWN_LISTENS.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        until("the repeats over", finished).await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // a late connection would show now
         assert_eq!(CANCELLED.load(Ordering::SeqCst), 1);
-        // The bookkeeping still ends: Alice may speak again.
-        tokio::time::timeout(Duration::from_secs(3), after_cancels())
+        // The bookkeeping ended: Alice may speak again.
+        tokio::time::timeout(Duration::from_secs(1), after_cancels_in(&TABLE))
             .await
             .unwrap();
     }
