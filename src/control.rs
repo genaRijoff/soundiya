@@ -317,6 +317,21 @@ async fn handle(
         }
         "PLAY" if !argument.is_empty() => send(sender, Intent::Play(argument.to_owned())),
         "PLAY" => Err("missing search query".into()),
+        // YouTube: a search, the liked videos, and the sign-in of a TV (see `youtube`).
+        "YTPLAY" if !argument.is_empty() => send(sender, Intent::YouTube(argument.to_owned())),
+        "YTPLAY" => Err("missing search query".into()),
+        "YTLIKES" => send(sender, Intent::YouTubeLikes),
+        "YTLOGIN" => context
+            .client
+            .youtube
+            .begin_login()
+            .await
+            .map(|status| status.to_string()),
+        "YTAUTH" => Ok(context.client.youtube.status().to_string()),
+        "YTLOGOUT" => {
+            context.client.youtube.logout().await;
+            Ok("ytlogout".into())
+        }
         "FAV" => send(sender, Intent::Favorites),
         "PLAYLIST" if !argument.is_empty() => send(sender, Intent::Playlist(argument.to_owned())),
         "PLAYLIST" => Err("missing playlist name".into()),
