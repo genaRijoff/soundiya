@@ -425,10 +425,10 @@ fn spawn_fetch(
     let (sender, receiver) = mpsc::channel(24);
     let codec = stream.codec;
     tokio::spawn(async move {
-        let result = if stream.hls {
-            fetch_hls(&http, &stream.url, &sender).await
-        } else {
-            fetch(&http, &stream.url, &sender).await
+        let result = match stream.ranged {
+            Some(length) => fetch_ranged(&http, &stream.url, length, &sender).await,
+            None if stream.hls => fetch_hls(&http, &stream.url, &sender).await,
+            None => fetch(&http, &stream.url, &sender).await,
         };
         if let Err(e) = result {
             let _ = sender.send(Err(io::Error::other(e))).await;
@@ -471,6 +471,81 @@ async fn fetch(
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(e)) => return Err(format!("audio download: {e}")),
             Err(_) => return Err("audio download stalled".into()),
+        }
+    }
+}
+
+/// Ranges of one file: the first small so the music starts soon, then larger ones.
+const FIRST_RANGE: u64 = 256 << 10;
+const NEXT_RANGE: u64 = 2 << 20;
+/// A range cut off midway is asked for again (from where it stopped) this many times.
+const RANGE_RETRIES: u32 = 2;
+
+/// One file in byte ranges (`&range=a-b`, as YouTube's media servers take them), each one
+/// continuing where the last stopped; `length` 0 is unknown, and then a short range is the end.
+async fn fetch_ranged(
+    http: &reqwest::Client,
+    url: &str,
+    length: u64,
+    sender: &mpsc::Sender<io::Result<Bytes>>,
+) -> Result<(), String> {
+    let (mut at, mut retries) = (0u64, 0u32);
+    while length == 0 || at < length {
+        if sender.is_closed() {
+            return Ok(());
+        }
+        let wanted = if at == 0 { FIRST_RANGE } else { NEXT_RANGE };
+        let end = if length > 0 { (at + wanted).min(length) } else { at + wanted } - 1;
+        let (sent, result) = fetch_range(http, &format!("{url}&range={at}-{end}"), sender).await;
+        at += sent;
+        match result {
+            Ok(()) if sent == 0 && length == 0 => return Ok(()),
+            Ok(()) if sent == 0 => return Err("audio download: an empty range".into()),
+            Ok(()) if length == 0 && sent < end + 1 - (at - sent) => return Ok(()),
+            Ok(()) => retries = 0,
+            Err(_) if sender.is_closed() => return Ok(()),
+            Err(e) if e.retry && retries < RANGE_RETRIES => retries += 1,
+            Err(e) => return Err(e.message),
+        }
+    }
+    Ok(())
+}
+
+struct RangeError {
+    message: String,
+    /// A connection that dropped or stalled, not the server refusing.
+    retry: bool,
+}
+
+/// One range: its bytes go on as they arrive; how many went, whatever happened after.
+async fn fetch_range(
+    http: &reqwest::Client,
+    url: &str,
+    sender: &mpsc::Sender<io::Result<Bytes>>,
+) -> (u64, Result<(), RangeError>) {
+    let fail = |message: String, retry: bool| Err(RangeError { message, retry });
+    let mut response = match tokio::time::timeout(STALL, http.get(url).send()).await {
+        Err(_) => return (0, fail("audio download: no answer from the server".into(), true)),
+        Ok(Err(e)) => return (0, fail(format!("audio download: {}", e.without_url()), true)),
+        Ok(Ok(response)) => response,
+    };
+    if !response.status().is_success() {
+        let status = response.status();
+        return (0, fail(format!("audio download: HTTP {status}"), status.is_server_error()));
+    }
+    let mut sent = 0u64;
+    loop {
+        match tokio::time::timeout(STALL, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                let n = bytes.len() as u64;
+                if sender.send(Ok(bytes)).await.is_err() {
+                    return (sent, Ok(()));
+                }
+                sent += n;
+            }
+            Ok(Ok(None)) => return (sent, Ok(())),
+            Ok(Err(e)) => return (sent, fail(format!("audio download: {}", e.without_url()), true)),
+            Err(_) => return (sent, fail("audio download stalled".into(), true)),
         }
     }
 }
@@ -1476,5 +1551,120 @@ mod tests {
                 .zip(&split[..common - 4])
                 .all(|(a, b)| (i32::from(*a) - i32::from(*b)).abs() <= 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod ranged_tests {
+    use super::*;
+    use crate::soundcloud::{Codec, Stream};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A media server taking `&range=a-b` like YouTube's: the ranges asked for are kept; with
+    /// `cut` the second answer breaks off halfway.
+    async fn server(data: Vec<u8>, cut: bool) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (data, seen) = (Arc::new(data), asked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let (data, seen) = (data.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let line = String::from_utf8_lossy(&head);
+                    let range = line.split(['&', ' ']).find_map(|p| p.strip_prefix("range="));
+                    let (a, b) = range
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()))
+                        .unwrap();
+                    let count = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push((a, b));
+                        seen.len()
+                    };
+                    let end = (b as usize + 1).min(data.len());
+                    let body = &data[(a as usize).min(end)..end];
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let sent = if cut && count == 2 { &body[..body.len() / 2] } else { body };
+                    let _ = socket.write_all(sent).await;
+                });
+            }
+        });
+        (format!("http://{address}/videoplayback?id=1"), asked)
+    }
+
+    async fn download(url: &str, length: u64) -> Result<Vec<u8>, String> {
+        let (sender, mut receiver) = mpsc::channel(1024);
+        let http = reqwest::Client::new();
+        let url = url.to_owned();
+        let task = tokio::spawn(async move { fetch_ranged(&http, &url, length, &sender).await });
+        let mut got = Vec::new();
+        while let Some(bytes) = receiver.recv().await {
+            got.extend_from_slice(&bytes.unwrap());
+        }
+        task.await.unwrap().map(|()| got)
+    }
+
+    #[tokio::test]
+    async fn a_file_comes_in_ranges_each_going_on_where_the_last_stopped() {
+        let data: Vec<u8> = (0..(5 << 20) + 12_345).map(|i: u32| (i % 251) as u8).collect();
+        let (url, asked) = server(data.clone(), false).await;
+        assert_eq!(download(&url, data.len() as u64).await.unwrap(), data);
+        let first_end = FIRST_RANGE - 1;
+        assert_eq!(asked.lock().unwrap()[0], (0, first_end));
+        assert_eq!(asked.lock().unwrap()[1], (FIRST_RANGE, FIRST_RANGE + NEXT_RANGE - 1));
+        assert_eq!(asked.lock().unwrap().last().unwrap().1, data.len() as u64 - 1);
+        // A range cut off midway is asked for again from where it stopped.
+        let (url, asked) = server(data.clone(), true).await;
+        assert_eq!(download(&url, data.len() as u64).await.unwrap(), data);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked[2].0, FIRST_RANGE + NEXT_RANGE / 2, "{asked:?}");
+        // The length unknown: a short range is the end.
+        let (url, _) = server(data.clone(), false).await;
+        assert_eq!(download(&url, 0).await.unwrap(), data);
+    }
+
+    /// The whole way YouTube audio goes: ranges of a DASH-style AAC file (ftyp, moov, sidx,
+    /// moof/mdat…, as itag 140), through the fMP4 reader into the AAC decoder.
+    #[tokio::test]
+    async fn youtube_style_aac_in_fragmented_mp4_decodes() {
+        let dir = std::env::temp_dir().join(format!("dash-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.m4a");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
+            .args(["-ac", "2", "-ar", "44100", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"])
+            .args(["-movflags", "frag_keyframe+empty_moov+default_base_moof+global_sidx"])
+            .args(["-frag_duration", "5000000"])
+            .arg(&file)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no ffmpeg to make the test file");
+            return;
+        }
+        let data = std::fs::read(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (url, asked) = server(data.clone(), false).await;
+        let stream = Stream {
+            url,
+            hls: false,
+            codec: Codec::Aac,
+            ranged: Some(data.len() as u64),
+        };
+        let (rate, frames) = probe(reqwest::Client::new(), stream).await.unwrap();
+        assert_eq!(rate, 44_100);
+        assert!(frames >= 88_200, "{frames}");
+        assert!(!asked.lock().unwrap().is_empty());
     }
 }
