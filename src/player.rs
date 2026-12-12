@@ -475,75 +475,114 @@ async fn fetch(
     }
 }
 
-/// Ranges of one file: the first small so the music starts soon, then larger ones.
-const FIRST_RANGE: u64 = 256 << 10;
-const NEXT_RANGE: u64 = 2 << 20;
+/// Ranges of one file: the first small so the music starts soon. YouTube's media servers
+/// refuse (403) ranges too large for the player that asked for the link; a refused range is
+/// halved down to `MIN_RANGE` (as YaJarvis does).
+const FIRST_RANGE: u64 = 128 << 10;
+const NEXT_RANGE: u64 = 256 << 10;
+const MIN_RANGE: u64 = 64 << 10;
 /// A range cut off midway is asked for again (from where it stopped) this many times.
 const RANGE_RETRIES: u32 = 2;
 
-/// One file in byte ranges (`&range=a-b`, as YouTube's media servers take them), each one
-/// continuing where the last stopped; `length` 0 is unknown, and then a short range is the end.
+/// One file in byte ranges (`Range: bytes=a-b`), each one continuing where the last stopped;
+/// `length` 0 is unknown, and then a short range is the end.
 async fn fetch_ranged(
     http: &reqwest::Client,
     url: &str,
     length: u64,
     sender: &mpsc::Sender<io::Result<Bytes>>,
 ) -> Result<(), String> {
-    let (mut at, mut retries) = (0u64, 0u32);
+    let (mut at, mut retries, mut size) = (0u64, 0u32, NEXT_RANGE);
     while length == 0 || at < length {
         if sender.is_closed() {
             return Ok(());
         }
-        let wanted = if at == 0 { FIRST_RANGE } else { NEXT_RANGE };
+        let wanted = if at == 0 { FIRST_RANGE.min(size) } else { size };
         let end = if length > 0 { (at + wanted).min(length) } else { at + wanted } - 1;
-        let (sent, result) = fetch_range(http, &format!("{url}&range={at}-{end}"), sender).await;
+        let (sent, result) = fetch_range(http, url, at, end, sender).await;
         at += sent;
         match result {
-            Ok(()) if sent == 0 && length == 0 => return Ok(()),
-            Ok(()) if sent == 0 => return Err("audio download: an empty range".into()),
-            Ok(()) if length == 0 && sent < end + 1 - (at - sent) => return Ok(()),
-            Ok(()) => retries = 0,
+            Ok(Got::Whole) => return Ok(()),
+            Ok(Got::Part) if sent == 0 && length == 0 => return Ok(()),
+            Ok(Got::Part) if sent == 0 => return Err("audio download: an empty range".into()),
+            Ok(Got::Part) if length == 0 && sent < end + 1 - (at - sent) => return Ok(()),
+            Ok(Got::Part) => retries = 0,
             Err(_) if sender.is_closed() => return Ok(()),
-            Err(e) if e.retry && retries < RANGE_RETRIES => retries += 1,
-            Err(e) => return Err(e.message),
+            Err(RangeError::TooLarge) if wanted > MIN_RANGE => size = (wanted / 2).max(MIN_RANGE),
+            Err(RangeError::TooLarge) => return Err("audio download: HTTP 403 Forbidden".into()),
+            Err(RangeError::Failed { retry: true, .. }) if retries < RANGE_RETRIES => retries += 1,
+            Err(RangeError::Failed { message, .. }) => return Err(message),
         }
     }
     Ok(())
 }
 
-struct RangeError {
-    message: String,
-    /// A connection that dropped or stalled, not the server refusing.
-    retry: bool,
+/// What one range brought.
+enum Got {
+    /// The range asked for (206).
+    Part,
+    /// The whole file at once: the server ignored the range (200 for the first one).
+    Whole,
+}
+
+enum RangeError {
+    /// 403: refused, maybe as too large for this link.
+    TooLarge,
+    Failed {
+        message: String,
+        /// A connection that dropped or stalled, or the server's own trouble.
+        retry: bool,
+    },
 }
 
 /// One range: its bytes go on as they arrive; how many went, whatever happened after.
 async fn fetch_range(
     http: &reqwest::Client,
     url: &str,
+    start: u64,
+    end: u64,
     sender: &mpsc::Sender<io::Result<Bytes>>,
-) -> (u64, Result<(), RangeError>) {
-    let fail = |message: String, retry: bool| Err(RangeError { message, retry });
-    let mut response = match tokio::time::timeout(STALL, http.get(url).send()).await {
+) -> (u64, Result<Got, RangeError>) {
+    let fail = |message: String, retry: bool| Err(RangeError::Failed { message, retry });
+    let request = http
+        .get(url)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+    let mut response = match tokio::time::timeout(STALL, request.send()).await {
         Err(_) => return (0, fail("audio download: no answer from the server".into(), true)),
         Ok(Err(e)) => return (0, fail(format!("audio download: {}", e.without_url()), true)),
         Ok(Ok(response)) => response,
     };
-    if !response.status().is_success() {
-        let status = response.status();
-        return (0, fail(format!("audio download: HTTP {status}"), status.is_server_error()));
-    }
+    let status = response.status();
+    let got = match status.as_u16() {
+        206 => {
+            // The part asked for, from where it was asked: anything else would garble the file.
+            let from = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes "))
+                .and_then(|v| v.split_once('-'))
+                .and_then(|(from, _)| from.parse::<u64>().ok());
+            if from != Some(start) {
+                return (0, fail("audio download: the server sent another part".into(), false));
+            }
+            Got::Part
+        }
+        200 if start == 0 => Got::Whole,
+        403 => return (0, Err(RangeError::TooLarge)),
+        _ => return (0, fail(format!("audio download: HTTP {status}"), status.is_server_error())),
+    };
     let mut sent = 0u64;
     loop {
         match tokio::time::timeout(STALL, response.chunk()).await {
             Ok(Ok(Some(bytes))) => {
                 let n = bytes.len() as u64;
                 if sender.send(Ok(bytes)).await.is_err() {
-                    return (sent, Ok(()));
+                    return (sent, Ok(got));
                 }
                 sent += n;
             }
-            Ok(Ok(None)) => return (sent, Ok(())),
+            Ok(Ok(None)) => return (sent, Ok(got)),
             Ok(Err(e)) => return (sent, fail(format!("audio download: {}", e.without_url()), true)),
             Err(_) => return (sent, fail("audio download stalled".into(), true)),
         }
@@ -1561,9 +1600,17 @@ mod ranged_tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A media server taking `&range=a-b` like YouTube's: the ranges asked for are kept; with
-    /// `cut` the second answer breaks off halfway.
+    /// A media server like YouTube's: `Range: bytes=a-b` answered with 206, ranges over
+    /// `largest` refused (403), the ranges asked for kept; with `cut` the second answer breaks
+    /// off halfway.
     async fn server(data: Vec<u8>, cut: bool) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
+        server_limited(data, cut, u64::MAX).await
+    }
+    async fn server_limited(
+        data: Vec<u8>,
+        cut: bool,
+        largest: u64,
+    ) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1581,8 +1628,8 @@ mod ranged_tests {
                         }
                         head.push(byte[0]);
                     }
-                    let line = String::from_utf8_lossy(&head);
-                    let range = line.split(['&', ' ']).find_map(|p| p.strip_prefix("range="));
+                    let line = String::from_utf8_lossy(&head).to_lowercase();
+                    let range = line.lines().find_map(|l| l.strip_prefix("range: bytes="));
                     let (a, b) = range
                         .and_then(|r| r.split_once('-'))
                         .map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()))
@@ -1592,9 +1639,18 @@ mod ranged_tests {
                         seen.push((a, b));
                         seen.len()
                     };
+                    if b - a + 1 > largest {
+                        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
                     let end = (b as usize + 1).min(data.len());
                     let body = &data[(a as usize).min(end)..end];
-                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        end.max(1) - 1,
+                        data.len(),
+                        body.len()
+                    );
                     let _ = socket.write_all(head.as_bytes()).await;
                     let sent = if cut && count == 2 { &body[..body.len() / 2] } else { body };
                     let _ = socket.write_all(sent).await;
@@ -1633,6 +1689,14 @@ mod ranged_tests {
         // The length unknown: a short range is the end.
         let (url, _) = server(data.clone(), false).await;
         assert_eq!(download(&url, 0).await.unwrap(), data);
+        // Ranges refused as too large are halved until they are taken.
+        let (url, asked) = server_limited(data.clone(), false, 70_000).await;
+        assert_eq!(download(&url, data.len() as u64).await.unwrap(), data);
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.iter().skip(3).all(|(a, b)| b - a + 1 == MIN_RANGE || *b == data.len() as u64 - 1), "{asked:?}");
+        // Refused even at the smallest: a clear error.
+        let (url, _) = server_limited(data.clone(), false, 1000).await;
+        assert_eq!(download(&url, data.len() as u64).await.unwrap_err(), "audio download: HTTP 403 Forbidden");
     }
 
     /// The whole way YouTube audio goes: ranges of a DASH-style AAC file (ftyp, moov, sidx,
