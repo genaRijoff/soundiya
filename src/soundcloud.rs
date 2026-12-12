@@ -63,10 +63,38 @@ pub struct Track {
     pub url: String,
     authorization: String,
     transcodings: Vec<Transcoding>,
+    /// A YouTube video rather than a SoundCloud track (see `youtube`).
+    pub youtube: Option<String>,
 }
 impl Track {
     pub fn label(&self) -> String {
         format!("{} - {}", self.artist, self.title)
+    }
+
+    /// A YouTube video in the queue. Its id is derived from the video's, above every
+    /// SoundCloud id and below 2^53, so it stays exact in the panel's JavaScript.
+    pub fn from_youtube(
+        video: String,
+        title: String,
+        artist: String,
+        duration_ms: u64,
+        art: String,
+    ) -> Track {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in video.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        Track {
+            id: (hash & ((1 << 52) - 1)) | (1 << 52),
+            title,
+            artist,
+            duration_ms,
+            art,
+            url: format!("https://www.youtube.com/watch?v={video}"),
+            authorization: String::new(),
+            transcodings: Vec::new(),
+            youtube: Some(video),
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +103,9 @@ pub struct Stream {
     /// An HLS playlist of segments rather than one continuous file.
     pub hls: bool,
     pub codec: Codec,
+    /// One file fetched in byte ranges, of this length (0: unknown): YouTube's media servers
+    /// cut a plain download of a whole file short.
+    pub ranged: Option<u64>,
 }
 
 /// One of the signed-in user's playlists or albums (`PLAYLISTS`).
@@ -102,6 +133,8 @@ pub struct Client {
     client_id: tokio::sync::Mutex<Option<String>>,
     oauth: Mutex<Option<String>>,
     user_id: Mutex<Option<u64>>,
+    /// The second source: YouTube's search, sign-in and streams.
+    pub youtube: std::sync::Arc<crate::youtube::YouTube>,
 }
 
 impl Client {
@@ -135,7 +168,9 @@ impl Client {
         let oauth = std::fs::read_to_string(state_dir.join("oauth-token"))
             .ok()
             .and_then(|s| clean_token(&s));
+        let youtube = std::sync::Arc::new(crate::youtube::YouTube::new(state_dir.clone())?);
         Ok(Self {
+            youtube,
             // The whole-request timeout would cut long audio bodies, so streams get none.
             api: build(Some(Duration::from_secs(25)), false)?,
             media: build(None, false)?,
@@ -162,6 +197,10 @@ impl Client {
     }
     pub fn media_http(&self) -> reqwest::Client {
         if (self.reuse)() { self.media_pooled.clone() } else { self.media.clone() }
+    }
+    /// The client a stream is downloaded with: YouTube's own (no bypass) for its streams.
+    pub fn http_for(&self, stream: &Stream) -> reqwest::Client {
+        if stream.ranged.is_some() { self.youtube.media_http() } else { self.media_http() }
     }
     /// Opens a kept-alive connection to the API ahead of a request, while Alice still listens
     /// to the phrase, so the search does not wait for the TCP and TLS handshakes.
@@ -598,6 +637,9 @@ impl Client {
 
     /// Asks SoundCloud for a playable URL in the best format this player can decode.
     pub async fn stream(&self, track: &Track) -> Res<Stream> {
+        if let Some(video) = &track.youtube {
+            return self.youtube.stream(video).await;
+        }
         let mut choices: Vec<(u32, Codec, &Transcoding)> = track
             .transcodings
             .iter()
@@ -623,6 +665,7 @@ impl Client {
                             url: url.to_owned(),
                             hls: choice.protocol == "hls",
                             codec,
+                            ranged: None,
                         });
                     }
                 }
@@ -686,6 +729,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         url: v["permalink_url"].as_str().unwrap_or_default().to_owned(),
         authorization: v["track_authorization"].as_str().unwrap_or_default().to_owned(),
         transcodings,
+        youtube: None,
     })
 }
 
