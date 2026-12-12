@@ -58,6 +58,8 @@ pub enum Intent {
     YouTube(String),
     /// "включи мои лайки на ютубе", "включи ютуб": the signed-in user's liked videos.
     YouTubeLikes,
+    /// These YouTube videos, in this order (the bot's panel).
+    YouTubeVideos(Vec<String>),
 }
 pub struct Event {
     pub intent: Intent,
