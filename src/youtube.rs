@@ -43,6 +43,8 @@ pub const MAX_LIKED: usize = 200;
 /// Videos listed lately (searches, likes) are remembered, so the panel can play them by id;
 /// the memory starts over past this many.
 const REMEMBERED: usize = 500;
+/// Feeds (subscriptions, recommendations, history) and mixes list at most this many videos.
+pub const MAX_FEED: usize = 60;
 /// `tracks` asks YouTube about at most this many videos it does not remember.
 const MAX_LOOKUPS: usize = 25;
 
@@ -72,6 +74,24 @@ pub struct YouTube {
     login: Mutex<Login>,
     /// Videos listed lately, by id.
     listed: Mutex<HashMap<String, Track>>,
+}
+
+/// A playlist of the signed-in account, as the panel lists it.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Playlist {
+    pub id: String,
+    pub title: String,
+    /// "24 видео", as YouTube words it; may be empty.
+    pub count: String,
+    pub art: String,
+}
+
+/// A playlist id: `PL…`, `LL`, `WL`, `OLAK5uy_…`, `RD…`: letters, digits, `-` and `_`.
+pub fn valid_playlist(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A YouTube video id: 11 characters of `[A-Za-z0-9_-]`.
@@ -287,6 +307,9 @@ fn playlist_results(page: &Value, out: &mut Vec<Track>, limit: usize) {
                     "tileRenderer",
                     "videoRenderer",
                     "gridVideoRenderer",
+                    // The watch page: the videos of a mix, and the related ones.
+                    "playlistPanelVideoRenderer",
+                    "compactVideoRenderer",
                 ] {
                     if let Some(item) = map.get(name) {
                         if let Some(track) = playlist_track(name, item)
@@ -316,6 +339,103 @@ fn playlist_results(page: &Value, out: &mut Vec<Track>, limit: usize) {
         }
     }
     walk(page, 0, out, limit);
+}
+
+/// The songs of a watch page's mix (then its related videos), without the video it is for
+/// and without live streams.
+fn mix_results(data: &Value, seed: &str, limit: usize) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    playlist_results(data, &mut tracks, limit + 1);
+    tracks.retain(|t| t.youtube.as_deref() != Some(seed) && t.duration_ms > 0);
+    tracks.truncate(limit);
+    tracks
+}
+
+/// The playlists of a signed-in library page (TV tiles), in order.
+fn playlist_tiles(page: &Value, out: &mut Vec<Playlist>, limit: usize) {
+    fn walk(value: &Value, depth: usize, out: &mut Vec<Playlist>, limit: usize) {
+        if out.len() >= limit || depth > 24 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if let Some(tile) = map.get("tileRenderer") {
+                    if let Some(playlist) = playlist_tile(tile)
+                        && !out.iter().any(|p| p.id == playlist.id)
+                    {
+                        out.push(playlist);
+                    }
+                    return;
+                }
+                for (key, child) in map {
+                    if !matches!(key.as_str(), "menu" | "header" | "topbar" | "frameworkUpdates") {
+                        walk(child, depth + 1, out, limit);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, depth + 1, out, limit);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(page, 0, out, limit);
+}
+
+fn playlist_tile(tile: &Value) -> Option<Playlist> {
+    if tile["contentType"].as_str() != Some("TILE_CONTENT_TYPE_PLAYLIST") {
+        return None;
+    }
+    let id = find(tile, "browseEndpoint", 0)
+        .and_then(|b| b["browseId"].as_str())
+        .and_then(|b| b.strip_prefix("VL"))
+        .or_else(|| find(tile, "watchEndpoint", 0).and_then(|w| w["playlistId"].as_str()))
+        .filter(|id| valid_playlist(id))?;
+    let title = find(tile, "tileMetadataRenderer", 0)
+        .map(|m| label(&m["title"]).trim().to_owned())
+        .filter(|t| !t.is_empty())?;
+    // "24 видео" sits on the cover or among the lines under the title.
+    let mut count = find(tile, "thumbnailOverlayTimeStatusRenderer", 0)
+        .map(|t| label(&t["text"]))
+        .unwrap_or_default();
+    if !count.chars().any(|c| c.is_ascii_digit()) {
+        count = tile_lines(tile)
+            .into_iter()
+            .find(|l| l.chars().any(|c| c.is_ascii_digit()))
+            .unwrap_or_default();
+    }
+    let art = find(tile, "thumbnails", 0).map(thumbnail).unwrap_or_default();
+    Some(Playlist {
+        id: id.to_owned(),
+        title,
+        count: count.trim().to_owned(),
+        art,
+    })
+}
+
+/// The texts of a tile's lines (channel, views, counts).
+fn tile_lines(tile: &Value) -> Vec<String> {
+    fn walk(value: &Value, depth: usize, out: &mut Vec<String>) {
+        if depth > 16 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("lineItemRenderer") {
+                    out.push(label(&item["text"]));
+                    return;
+                }
+                map.values().for_each(|v| walk(v, depth + 1, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(tile, 0, &mut out);
+    out
 }
 
 /// The token of a playlist page's next page.
@@ -858,6 +978,124 @@ impl YouTube {
         Ok(value)
     }
 
+    /// The videos of a signed-in page (a feed or a playlist), page after page up to `limit`;
+    /// in feeds (`playable`), only videos with a length (no live streams, no premieres).
+    async fn signed_videos(
+        &self,
+        browse_id: &str,
+        limit: usize,
+        playable: bool,
+    ) -> Result<Vec<Track>, String> {
+        let access = self.bearer().await?;
+        let mut tracks = Vec::new();
+        let mut body = json!({"browseId": browse_id});
+        for _ in 0..MAX_PAGES {
+            let page = self.browse(&access, body).await?;
+            playlist_results(&page, &mut tracks, limit);
+            match continuation(&page) {
+                Some(token) if tracks.len() < limit => body = json!({"continuation": token}),
+                _ => break,
+            }
+        }
+        if playable {
+            tracks.retain(|t| t.duration_ms > 0);
+        }
+        eprintln!("youtube: {} videos ({browse_id})", tracks.len());
+        self.remember(&tracks);
+        Ok(tracks)
+    }
+
+    /// New videos of the channels the account follows.
+    pub async fn subscriptions(&self, limit: usize) -> Result<Vec<Track>, String> {
+        self.signed_videos("FEsubscriptions", limit, true).await
+    }
+
+    /// What YouTube recommends to the account (its TV home page).
+    pub async fn recommended(&self, limit: usize) -> Result<Vec<Track>, String> {
+        self.signed_videos("FEwhat_to_watch", limit, true).await
+    }
+
+    /// What the account watched lately.
+    pub async fn history(&self, limit: usize) -> Result<Vec<Track>, String> {
+        self.signed_videos("FEhistory", limit, false).await
+    }
+
+    /// The videos of a playlist (the account's own, or any public one).
+    pub async fn playlist(&self, id: &str, limit: usize) -> Result<Vec<Track>, String> {
+        if !valid_playlist(id) {
+            return Err("not a YouTube playlist id".into());
+        }
+        self.signed_videos(&format!("VL{id}"), limit, false).await
+    }
+
+    /// The account's playlists, as the TV's library lists them.
+    pub async fn playlists(&self, limit: usize) -> Result<Vec<Playlist>, String> {
+        let access = self.bearer().await?;
+        for page in ["FEplaylist_aggregation", "FElibrary"] {
+            let mut out = Vec::new();
+            playlist_tiles(&self.browse(&access, json!({"browseId": page})).await?, &mut out, limit);
+            if !out.is_empty() {
+                eprintln!("youtube: {} playlists ({page})", out.len());
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// A mix like YouTube's own ("Радио"): songs like `video`, without it; no sign-in needed.
+    pub async fn mix(&self, video: &str, limit: usize) -> Result<Vec<Track>, String> {
+        if !valid_id(video) {
+            return Err("not a YouTube video id".into());
+        }
+        let body = json!({
+            "context": {"client": {"clientName": "WEB", "clientVersion": WEB_VERSION, "hl": "ru"}},
+            "videoId": video,
+            "playlistId": format!("RD{video}"),
+        });
+        let tracks = mix_results(&self.post("next", WEB_AGENT, &body).await?, video, limit);
+        self.remember(&tracks);
+        Ok(tracks)
+    }
+
+    /// `soundiya ytcheck`: what each YouTube list gives on this speaker, one line each.
+    pub async fn check(&self) -> String {
+        fn line<T>(name: &str, found: &Result<Vec<T>, String>, first: impl Fn(&T) -> String) -> String {
+            match found {
+                Ok(items) if items.is_empty() => format!("{name}: пусто"),
+                Ok(items) => format!("{name}: {} · «{}»", items.len(), first(&items[0])),
+                Err(e) => format!("{name}: ошибка — {e}"),
+            }
+        }
+        let title = |t: &Track| t.title.clone();
+        let search = self.search("музыка", 10).await;
+        let seed = search
+            .as_ref()
+            .ok()
+            .and_then(|found| found.first())
+            .and_then(|t| t.youtube.clone());
+        let mix = match &seed {
+            Some(video) => self.mix(video, 25).await,
+            None => Err("нет видео для микса".into()),
+        };
+        let mut lines = vec![line("поиск", &search, title), line("микс", &mix, title)];
+        if self.status()["signed_in"] == true {
+            lines.push(line("лайки", &self.liked(MAX_LIKED).await, title));
+            lines.push(line("подписки", &self.subscriptions(MAX_FEED).await, title));
+            lines.push(line("рекомендации", &self.recommended(MAX_FEED).await, title));
+            lines.push(line("история", &self.history(MAX_FEED).await, title));
+            let playlists = self.playlists(50).await;
+            lines.push(line("плейлисты", &playlists, |p: &Playlist| p.title.clone()));
+            if let Ok(first) = playlists.as_ref().map(|p| p.first().cloned())
+                && let Some(first) = first
+            {
+                lines.push(line("плейлист «первый»", &self.playlist(&first.id, 50).await, title));
+            }
+        } else {
+            lines.push("вход: нет — лайки, подписки, рекомендации, история и плейлисты после входа".into());
+        }
+        lines.join(" | ")
+    }
+
     /// The signed-in user's liked videos (the "LL" playlist; YouTube Music's "LM" if that one
     /// is empty), newest first.
     pub async fn liked(&self, limit: usize) -> Result<Vec<Track>, String> {
@@ -1071,6 +1309,66 @@ mod tests {
             verification_url(&json!({})),
             "https://www.google.com/device"
         );
+    }
+
+    #[test]
+    fn a_mix_lists_songs_like_the_video_without_it() {
+        let panel = |id: &str, title: &str, length: &str| json!({"playlistPanelVideoRenderer": {
+            "videoId": id, "title": {"simpleText": title}, "shortBylineText": {"runs": [{"text": "КИНО"}]},
+            "lengthText": {"simpleText": length},
+            "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/x/default.jpg"}]},
+        }});
+        let data = json!({"contents": {"twoColumnWatchNextResults": {
+            "playlist": {"playlist": {"contents": [
+                panel("seedseedsee", "Группа крови", "4:46"),
+                panel("aaaaaaaaaaa", "Кукушка", "6:36"),
+                panel("bbbbbbbbbbb", "Live", ""),
+                panel("ccccccccccc", "Звезда", "3:45"),
+            ]}},
+            "secondaryResults": {"secondaryResults": {"results": [{"compactVideoRenderer": {
+                "videoId": "ddddddddddd", "title": {"simpleText": "Похожее"},
+                "longBylineText": {"runs": [{"text": "Сплин"}]}, "lengthText": {"simpleText": "3:10"},
+            }}]}},
+        }}});
+        let mix = mix_results(&data, "seedseedsee", 25);
+        let titles: Vec<&str> = mix.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Кукушка", "Звезда", "Похожее"]);
+        assert_eq!((mix[0].artist.as_str(), mix[0].duration_ms), ("КИНО", 396_000));
+        assert_eq!(mix_results(&data, "seedseedsee", 1).len(), 1);
+        assert!(mix_results(&json!({}), "seedseedsee", 25).is_empty());
+    }
+
+    #[test]
+    fn the_library_lists_playlists_and_not_videos() {
+        let tile = |kind: &str, browse: &str, title: &str, line: &str| json!({"tileRenderer": {
+            "contentType": kind,
+            "header": {"tileHeaderRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/p.jpg"}]}}},
+            "metadata": {"tileMetadataRenderer": {"title": {"simpleText": title}, "lines": [{"lineRenderer": {"items": [
+                {"lineItemRenderer": {"text": {"simpleText": "Олег"}}},
+                {"lineItemRenderer": {"text": {"simpleText": line}}},
+            ]}}]}},
+            "onSelectCommand": {"browseEndpoint": {"browseId": browse}},
+        }});
+        let page = json!({"contents": {"tvBrowseRenderer": {"content": {"items": [
+            tile("TILE_CONTENT_TYPE_PLAYLIST", "VLPLabc_DEF-123", "Для машины", "24 видео"),
+            tile("TILE_CONTENT_TYPE_VIDEO", "VLPLnot", "Видео", "3:10"),
+            tile("TILE_CONTENT_TYPE_PLAYLIST", "VLWL", "Смотреть позже", "8 видео"),
+            tile("TILE_CONTENT_TYPE_PLAYLIST", "VLPL bad id", "Плохой", "1 видео"),
+            tile("TILE_CONTENT_TYPE_PLAYLIST", "VLPLabc_DEF-123", "Для машины", "24 видео"),
+        ]}}}});
+        let mut out = Vec::new();
+        playlist_tiles(&page, &mut out, 50);
+        assert_eq!(
+            out,
+            [
+                Playlist { id: "PLabc_DEF-123".into(), title: "Для машины".into(), count: "24 видео".into(), art: "https://i.ytimg.com/p.jpg".into() },
+                Playlist { id: "WL".into(), title: "Смотреть позже".into(), count: "8 видео".into(), art: "https://i.ytimg.com/p.jpg".into() },
+            ]
+        );
+        assert!(valid_playlist("PLabc_DEF-123") && valid_playlist("LL") && valid_playlist("OLAK5uy_x"));
+        for bad in ["", "P", "PL x", "PL/../x", &"P".repeat(65)] {
+            assert!(!valid_playlist(bad), "{bad}");
+        }
     }
 
     #[test]

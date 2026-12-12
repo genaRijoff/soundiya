@@ -60,6 +60,8 @@ pub enum Intent {
     YouTubeLikes,
     /// These YouTube videos, in this order (the bot's panel).
     YouTubeVideos(Vec<String>),
+    /// A YouTube playlist by id (the bot's panel).
+    YouTubePlaylist(String),
 }
 pub struct Event {
     pub intent: Intent,
