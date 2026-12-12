@@ -77,6 +77,7 @@ soundiya - SoundCloud for Yandex Stations
   soundiya ytlogin            sign in to YouTube as a TV: prints the code for google.com/device
   soundiya ytauth             the YouTube sign-in: signed in, or the code still waited for
   soundiya ytlogout           forget the YouTube sign-in
+  soundiya ytcheck            what each YouTube list gives here (search, mix, likes, feeds, playlists)
   soundiya talk               Alice listens now, without her name; with the Telegram bot's
                               conversations on, what is said goes to its agent (for a wake
                               word of your own)
@@ -166,6 +167,7 @@ fn main() -> ExitCode {
         "ytlikes" => command_line("YTLIKES", ""),
         "ytlogin" => command_line("YTLOGIN", ""),
         "ytauth" => command_line("YTAUTH", ""),
+        "ytcheck" => command_line("YTCHECK", ""),
         "ytlogout" => command_line("YTLOGOUT", ""),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
@@ -277,6 +279,11 @@ fn command_line(command: &str, argument: &str) -> Result<(), String> {
     let mut reply = String::new();
     socket.read_to_string(&mut reply).map_err(|e| e.to_string())?;
     match reply.trim().split_once(' ') {
+        // A report of several lines comes as one, its lines joined by " | ".
+        Some(("OK", text)) if command == "YTCHECK" => {
+            println!("{}", text.replace(" | ", "\n"));
+            Ok(())
+        }
         Some(("OK", text)) => {
             println!("{text}");
             Ok(())
@@ -346,6 +353,10 @@ enum Fetch {
     YouTubeLikes,
     /// YouTube videos by id, in this order (the bot's panel).
     YouTubeVideos(Vec<String>),
+    /// A YouTube playlist by id (the bot's panel).
+    YouTubePlaylist(String),
+    /// Songs like a YouTube video (its mix); more of its channel if there is no mix.
+    YouTubeLike { video: String, channel: String },
 }
 
 fn is_link(text: &str) -> bool {
@@ -658,7 +669,11 @@ impl App {
         );
         let youtube = matches!(
             what,
-            Fetch::YouTube(_) | Fetch::YouTubeLikes | Fetch::YouTubeVideos(_)
+            Fetch::YouTube(_)
+                | Fetch::YouTubeLikes
+                | Fetch::YouTubeVideos(_)
+                | Fetch::YouTubePlaylist(_)
+                | Fetch::YouTubeLike { .. }
         );
         tokio::spawn(async move {
             let _ = voice::prepare_playback(native, from_voice).await;
@@ -666,6 +681,11 @@ impl App {
                 Fetch::YouTube(query) => client.youtube.search(&query, QUEUE).await,
                 Fetch::YouTubeLikes => client.youtube.liked(youtube::MAX_LIKED).await,
                 Fetch::YouTubeVideos(videos) => client.youtube.tracks(&videos).await,
+                Fetch::YouTubePlaylist(id) => client.youtube.playlist(&id, youtube::MAX_LIKED).await,
+                Fetch::YouTubeLike { video, channel } => match client.youtube.mix(&video, QUEUE).await {
+                    Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+                    _ => client.youtube.search(&channel, QUEUE).await,
+                },
                 Fetch::Playlist(name) => match client.playlist(&name, 100).await {
                     Ok(Some((title, tracks))) => {
                         eprintln!("playlist: {title} ({} tracks)", tracks.len());
@@ -841,9 +861,12 @@ impl App {
             Intent::Chart { trending, genre } => self.load(Fetch::Chart { trending, genre }, from_voice),
             Intent::Related if self.active() => {
                 if let Some(track) = self.queue.get(self.index) {
-                    // A YouTube video: more from its channel.
+                    // A YouTube video: its mix (or more from its channel).
                     let what = match &track.youtube {
-                        Some(_) => Fetch::YouTube(track.artist.clone()),
+                        Some(video) => Fetch::YouTubeLike {
+                            video: video.clone(),
+                            channel: track.artist.clone(),
+                        },
                         None => Fetch::Related(track.id),
                     };
                     self.load(what, from_voice);
@@ -852,6 +875,7 @@ impl App {
             Intent::YouTube(query) => self.load(Fetch::YouTube(query), from_voice),
             Intent::YouTubeLikes => self.load(Fetch::YouTubeLikes, from_voice),
             Intent::YouTubeVideos(videos) => self.load(Fetch::YouTubeVideos(videos), from_voice),
+            Intent::YouTubePlaylist(id) => self.load(Fetch::YouTubePlaylist(id), from_voice),
             Intent::NowPlaying if self.active() && self.speech => {
                 if let Some(track) = self.queue.get(self.index) {
                     self.silence(from_voice);
