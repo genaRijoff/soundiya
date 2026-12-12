@@ -1096,11 +1096,25 @@ static CANCELS: std::sync::Mutex<Cancels> = std::sync::Mutex::new(Cancels {
     pending: 0,
     last: None,
 });
+/// Counts the times Alice started listening (state LISTENING): a repeated cancel is for her
+/// answer to the command just handled, never for a new phrase she was called for meanwhile.
+static LISTENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn cancel_again(address: SocketAddr) {
+    cancel_again_with(address, &LISTENS);
+}
+/// The repeated cancels, unless Alice starts listening again before one is due: she was called
+/// anew ("Алиса, стоп" … "Алиса, …" right after), and that request is not to be cut off.
+fn cancel_again_with(address: SocketAddr, listens: &'static std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering;
+    let listening = listens.load(Ordering::Acquire);
     CANCELS.lock().unwrap().pending += 1;
     tokio::spawn(async move {
         for delay in [600, 900] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
+            if listens.load(Ordering::Acquire) != listening {
+                eprintln!("voice: Alice listens to a new phrase; no more cancels for the last one");
+                break;
+            }
             let _ = cancel_alice(address).await;
         }
         let mut cancels = CANCELS.lock().unwrap();
@@ -1192,6 +1206,7 @@ async fn read_events(
             last_state = Some(state);
             eprintln!("voice: alice state {state}");
             if state == 1 {
+                LISTENS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 warm.notify_one(); // LISTENING: a request may follow
                 // In a conversation the phrase coming is most likely for the agent.
                 if asks
@@ -1318,6 +1333,41 @@ mod tests {
         assert_eq!(objects, ["AliceCapability", "PlaybackControlCapability"]);
         prepare_playback(None, true).await.unwrap();
     }
+    /// "Алиса, стоп" and at once "Алиса, …": the repeated cancels of the first answer must not
+    /// cut the new request off (they did: Alice's log showed `stopConversation` 1.5 s after
+    /// "стоп", half a second into the new phrase).
+    #[tokio::test]
+    async fn a_new_phrase_is_not_cut_off_by_the_cancels_of_the_last_one() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        static OWN_LISTENS: AtomicU64 = AtomicU64::new(0);
+        static CANCELLED: AtomicUsize = AtomicUsize::new(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut sink = Vec::new();
+                let _ = socket.read_to_end(&mut sink).await;
+                CANCELLED.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // Nobody calls Alice meanwhile: both repeated cancels go.
+        cancel_again_with(address, &OWN_LISTENS);
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(CANCELLED.load(Ordering::SeqCst), 2);
+        // She is called again after the first one: the second is not sent.
+        CANCELLED.store(0, Ordering::SeqCst);
+        cancel_again_with(address, &OWN_LISTENS);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(CANCELLED.load(Ordering::SeqCst), 1);
+        OWN_LISTENS.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(CANCELLED.load(Ordering::SeqCst), 1);
+        // The bookkeeping still ends: Alice may speak again.
+        tokio::time::timeout(Duration::from_secs(3), after_cancels())
+            .await
+            .unwrap();
+    }
+
     /// The frame the stock `maind --cli` sends for START_CONVERSATION, byte for byte (aliced
     /// silently ignores a frame that is off by a field).
     #[tokio::test]
