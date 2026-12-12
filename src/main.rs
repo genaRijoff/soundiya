@@ -14,6 +14,7 @@ mod rawfake;
 mod soundcloud;
 mod strategy;
 mod voice;
+mod youtube;
 mod volume_guard;
 
 use player::{Event as PlayerEvent, IDLE, PAUSED, PLAYING, Player};
@@ -71,6 +72,11 @@ soundiya - SoundCloud for Yandex Stations
   soundiya status             what is playing now
   soundiya state              the same and the queue, as JSON (for scripts and bots)
   soundiya jump N             play track N of the queue
+  soundiya yt QUERY...        search YouTube and play (AAC audio of the videos found)
+  soundiya ytlikes            play your liked YouTube videos (needs ytlogin)
+  soundiya ytlogin            sign in to YouTube as a TV: prints the code for google.com/device
+  soundiya ytauth             the YouTube sign-in: signed in, or the code still waited for
+  soundiya ytlogout           forget the YouTube sign-in
   soundiya talk               Alice listens now, without her name; with the Telegram bot's
                               conversations on, what is said goes to its agent (for a wake
                               word of your own)
@@ -156,6 +162,11 @@ fn main() -> ExitCode {
         "state" => command_line("STATE", ""),
         "jump" => command_line("JUMP", &rest),
         "talk" => command_line("TALK", ""),
+        "yt" | "youtube" => command_line("YTPLAY", &rest),
+        "ytlikes" => command_line("YTLIKES", ""),
+        "ytlogin" => command_line("YTLOGIN", ""),
+        "ytauth" => command_line("YTAUTH", ""),
+        "ytlogout" => command_line("YTLOGOUT", ""),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -329,6 +340,10 @@ enum Fetch {
     Ids(Vec<u64>),
     /// A playlist or album by id.
     PlaylistId(u64),
+    /// A YouTube search.
+    YouTube(String),
+    /// The signed-in user's liked YouTube videos.
+    YouTubeLikes,
 }
 
 fn is_link(text: &str) -> bool {
@@ -343,6 +358,16 @@ fn nothing_found(from_voice: bool) -> Option<String> {
 }
 fn unreachable_service(from_voice: bool) -> Option<String> {
     from_voice.then(|| "Не получилось связаться с Саундклауд".to_owned())
+}
+/// What Alice says when YouTube failed: sign-in first, or the service is out of reach.
+fn youtube_failed(error: &str, from_voice: bool) -> Option<String> {
+    from_voice.then(|| {
+        if error.contains("sign in") || error.contains("signed in") {
+            "Сначала войдите в ютуб через телеграм-бота".to_owned()
+        } else {
+            "Не получилось связаться с ютубом".to_owned()
+        }
+    })
 }
 
 /// What `soundiya state` prints: one line of JSON for scripts and bots.
@@ -564,7 +589,7 @@ impl App {
             };
             match stream {
                 Ok(stream) if player.is_current(generation) => {
-                    let source = player.open(generation, client.media_http(), stream);
+                    let source = player.open(generation, client.http_for(&stream), stream);
                     player.play_from(generation, source, from_ms);
                 }
                 Ok(_) => {}
@@ -629,9 +654,12 @@ impl App {
             self.native,
             self.messages.clone(),
         );
+        let youtube = matches!(what, Fetch::YouTube(_) | Fetch::YouTubeLikes);
         tokio::spawn(async move {
             let _ = voice::prepare_playback(native, from_voice).await;
             let found: Result<Vec<Track>, String> = match what {
+                Fetch::YouTube(query) => client.youtube.search(&query, QUEUE).await,
+                Fetch::YouTubeLikes => client.youtube.liked(youtube::MAX_LIKED).await,
                 Fetch::Playlist(name) => match client.playlist(&name, 100).await {
                     Ok(Some((title, tracks))) => {
                         eprintln!("playlist: {title} ({} tracks)", tracks.len());
@@ -659,6 +687,10 @@ impl App {
                     error: "nothing found".into(),
                     say: nothing_found(from_voice),
                 },
+                Err(e) if youtube => {
+                    let say = youtube_failed(&e, from_voice);
+                    Message::Failed { request, error: e, say }
+                }
                 Err(e) => Message::Failed { request, error: e, say: unreachable_service(from_voice) },
             };
             let _ = messages.send(message);
@@ -803,10 +835,16 @@ impl App {
             Intent::Chart { trending, genre } => self.load(Fetch::Chart { trending, genre }, from_voice),
             Intent::Related if self.active() => {
                 if let Some(track) = self.queue.get(self.index) {
-                    let id = track.id;
-                    self.load(Fetch::Related(id), from_voice);
+                    // A YouTube video: more from its channel.
+                    let what = match &track.youtube {
+                        Some(_) => Fetch::YouTube(track.artist.clone()),
+                        None => Fetch::Related(track.id),
+                    };
+                    self.load(what, from_voice);
                 }
             }
+            Intent::YouTube(query) => self.load(Fetch::YouTube(query), from_voice),
+            Intent::YouTubeLikes => self.load(Fetch::YouTubeLikes, from_voice),
             Intent::NowPlaying if self.active() && self.speech => {
                 if let Some(track) = self.queue.get(self.index) {
                     self.silence(from_voice);
