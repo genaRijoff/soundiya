@@ -166,8 +166,15 @@ impl Player {
         self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
     /// Starts downloading `stream` for `generation`; the result is handed to [`Player::play`].
-    pub fn open(&self, generation: u64, http: reqwest::Client, stream: Stream) -> ChannelSource {
-        spawn_fetch(http, stream, generation, self.shared.clone())
+    /// `relink` gets a fresh link to the same file when the media server refuses this one.
+    pub fn open(
+        &self,
+        generation: u64,
+        http: reqwest::Client,
+        stream: Stream,
+        relink: Option<Relink>,
+    ) -> ChannelSource {
+        spawn_fetch(http, stream, generation, self.shared.clone(), relink)
     }
     /// Plays `source`, silently skipping its first `from_ms` milliseconds.
     pub fn play_from(&self, generation: u64, source: ChannelSource, from_ms: u64) {
@@ -416,17 +423,26 @@ impl MediaSource for ChannelSource {
     }
 }
 
+/// Asks for a fresh link to a file whose link the media server stopped taking (YouTube's,
+/// a minute or so into a video): the new link and the file's length.
+pub type Relink = Arc<dyn Fn() -> Relinked + Send + Sync>;
+pub type Relinked =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, u64), String>> + Send>>;
+
 fn spawn_fetch(
     http: reqwest::Client,
     stream: Stream,
     generation: u64,
     shared: Arc<Shared>,
+    relink: Option<Relink>,
 ) -> ChannelSource {
     let (sender, receiver) = mpsc::channel(24);
     let codec = stream.codec;
     tokio::spawn(async move {
         let result = match stream.ranged {
-            Some(length) => fetch_ranged(&http, &stream.url, length, &sender).await,
+            Some(length) => {
+                fetch_ranged(&http, &stream.url, length, &sender, relink.as_ref()).await
+            }
             None if stream.hls => fetch_hls(&http, &stream.url, &sender).await,
             None => fetch(&http, &stream.url, &sender).await,
         };
@@ -555,24 +571,36 @@ const NEXT_RANGE: u64 = 256 << 10;
 const MIN_RANGE: u64 = 64 << 10;
 /// A range cut off midway is asked for again (from where it stopped) this many times.
 const RANGE_RETRIES: u32 = 2;
+/// Fresh links in a row that may bring nothing before the download gives up.
+const MAX_IDLE_LINKS: u32 = 2;
 
 /// One file in byte ranges (`Range: bytes=a-b`), each one continuing where the last stopped;
-/// `length` 0 is unknown, and then a short range is the end.
+/// `length` 0 is unknown, and then a short range is the end. A link refused even for the
+/// smallest range goes on with a fresh one from `relink`, from the same place, while each
+/// new link brings some of the file.
 async fn fetch_ranged(
     http: &reqwest::Client,
     url: &str,
     length: u64,
     sender: &mpsc::Sender<io::Result<Bytes>>,
+    relink: Option<&Relink>,
 ) -> Result<(), String> {
     let (mut at, mut retries, mut size) = (0u64, 0u32, NEXT_RANGE);
+    let mut url = url.to_owned();
+    // New links in a row that brought nothing.
+    let mut idle_links = 0u32;
+    let refused = || "audio download: HTTP 403 Forbidden".to_owned();
     while length == 0 || at < length {
         if sender.is_closed() {
             return Ok(());
         }
         let wanted = if at == 0 { FIRST_RANGE.min(size) } else { size };
         let end = if length > 0 { (at + wanted).min(length) } else { at + wanted } - 1;
-        let (sent, result) = fetch_range(http, url, at, end, sender).await;
+        let (sent, result) = fetch_range(http, &url, at, end, sender).await;
         at += sent;
+        if sent > 0 {
+            idle_links = 0;
+        }
         match result {
             Ok(Got::Whole) => return Ok(()),
             Ok(Got::Part) if sent == 0 && length == 0 => return Ok(()),
@@ -581,7 +609,25 @@ async fn fetch_ranged(
             Ok(Got::Part) => retries = 0,
             Err(_) if sender.is_closed() => return Ok(()),
             Err(RangeError::TooLarge) if wanted > MIN_RANGE => size = (wanted / 2).max(MIN_RANGE),
-            Err(RangeError::TooLarge) => return Err("audio download: HTTP 403 Forbidden".into()),
+            Err(RangeError::TooLarge) => {
+                let Some(relink) = relink.filter(|_| idle_links < MAX_IDLE_LINKS) else {
+                    return Err(refused());
+                };
+                idle_links += 1;
+                let (fresh, fresh_length) = relink()
+                    .await
+                    .map_err(|e| format!("{}; a new link: {e}", refused()))?;
+                // Another file (another length) would garble what was read so far.
+                if length > 0 && fresh_length != length {
+                    return Err(format!("{}; the new link is another file", refused()));
+                }
+                eprintln!(
+                    "player: stream: the link was refused at {} KB, going on with a new one",
+                    at >> 10
+                );
+                url = fresh;
+                size = NEXT_RANGE;
+            }
             Err(RangeError::Failed { retry: true, .. }) if retries < RANGE_RETRIES => retries += 1,
             Err(RangeError::Failed { message, .. }) => return Err(message),
         }
@@ -746,7 +792,7 @@ pub async fn probe(http: reqwest::Client, stream: Stream) -> Result<(u32, usize)
         generation: AtomicU64::new(1),
         voice: AtomicBool::new(false),
     });
-    let source = spawn_fetch(http, stream, 1, shared);
+    let source = spawn_fetch(http, stream, 1, shared, None);
     tokio::task::spawn_blocking(move || {
         let (mut demux, mut decoder) = Demux::open(source)?;
         let (mut frames, mut rate) = (0usize, 0u32);
@@ -1697,6 +1743,16 @@ mod ranged_tests {
         cut: bool,
         largest: u64,
     ) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
+        server_worn(data, cut, largest, u64::MAX).await
+    }
+    /// The same, its first link (`id=1`) worn out from byte `worn` on: refused (403) whatever
+    /// the range, as YouTube's after a minute or so; other links (`id=2`) take it all.
+    async fn server_worn(
+        data: Vec<u8>,
+        cut: bool,
+        largest: u64,
+        worn: u64,
+    ) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1725,7 +1781,8 @@ mod ranged_tests {
                         seen.push((a, b));
                         seen.len()
                     };
-                    if b - a + 1 > largest {
+                    let first_link = line.lines().next().is_some_and(|l| l.contains("id=1 "));
+                    if b - a + 1 > largest || (first_link && a >= worn) {
                         let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
@@ -1747,10 +1804,19 @@ mod ranged_tests {
     }
 
     async fn download(url: &str, length: u64) -> Result<Vec<u8>, String> {
+        download_relinked(url, length, None).await
+    }
+    async fn download_relinked(
+        url: &str,
+        length: u64,
+        relink: Option<Relink>,
+    ) -> Result<Vec<u8>, String> {
         let (sender, mut receiver) = mpsc::channel(1024);
         let http = reqwest::Client::new();
         let url = url.to_owned();
-        let task = tokio::spawn(async move { fetch_ranged(&http, &url, length, &sender).await });
+        let task = tokio::spawn(async move {
+            fetch_ranged(&http, &url, length, &sender, relink.as_ref()).await
+        });
         let mut got = Vec::new();
         while let Some(bytes) = receiver.recv().await {
             got.extend_from_slice(&bytes.unwrap());
@@ -1783,6 +1849,62 @@ mod ranged_tests {
         // Refused even at the smallest: a clear error.
         let (url, _) = server_limited(data.clone(), false, 1000).await;
         assert_eq!(download(&url, data.len() as u64).await.unwrap_err(), "audio download: HTTP 403 Forbidden");
+    }
+
+    #[tokio::test]
+    async fn a_link_refused_midway_goes_on_with_a_new_one_from_there() {
+        let data: Vec<u8> = (0..(3 << 20) + 777).map(|i: u32| (i % 253) as u8).collect();
+        let length = data.len() as u64;
+        let (url, asked) = server_worn(data.clone(), false, u64::MAX, 1 << 20).await;
+        let fresh = url.replace("id=1", "id=2");
+        let links = Arc::new(Mutex::new(0));
+        let counted = links.clone();
+        let relink: Relink = Arc::new(move || {
+            let (fresh, counted) = (fresh.clone(), counted.clone());
+            Box::pin(async move {
+                *counted.lock().unwrap() += 1;
+                Ok((fresh, length))
+            })
+        });
+        assert_eq!(
+            download_relinked(&url, length, Some(relink)).await.unwrap(),
+            data
+        );
+        assert_eq!(*links.lock().unwrap(), 1, "one new link");
+        let asked = asked.lock().unwrap().clone();
+        // Refused at the first range past 1 MB (halved down to the smallest), then the same
+        // place again with the new link.
+        let refused_at = asked
+            .iter()
+            .map(|&(a, _)| a)
+            .find(|&a| a >= 1 << 20)
+            .unwrap();
+        let there = asked.iter().filter(|&&(a, _)| a == refused_at).count();
+        assert_eq!(there, 4, "went on from where it was refused: {asked:?}");
+        // Without a way to a new link, or with one to another file: the refusal, as before.
+        assert_eq!(
+            download(&url, length).await.unwrap_err(),
+            "audio download: HTTP 403 Forbidden"
+        );
+        let other: Relink =
+            Arc::new(move || Box::pin(async move { Ok(("http://x/".to_owned(), 5)) }));
+        let e = download_relinked(&url, length, Some(other))
+            .await
+            .unwrap_err();
+        assert!(e.ends_with("the new link is another file"), "{e}");
+        // New links that bring nothing are given up after two.
+        let (worn, _) = server_worn(data.clone(), false, u64::MAX, 1 << 20).await;
+        let same = worn.clone();
+        let useless: Relink = Arc::new(move || {
+            let same = same.clone();
+            Box::pin(async move { Ok((same, length)) })
+        });
+        assert_eq!(
+            download_relinked(&worn, length, Some(useless))
+                .await
+                .unwrap_err(),
+            "audio download: HTTP 403 Forbidden"
+        );
     }
 
     /// The whole way YouTube audio goes: ranges of a DASH-style AAC file (ftyp, moov, sidx,
