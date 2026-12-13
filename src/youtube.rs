@@ -20,11 +20,36 @@ const API: &str = "https://www.youtube.com/youtubei/v1";
 const OAUTH: &str = "https://www.youtube.com/o/oauth2";
 const WEB_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0 Safari/537.36";
 const WEB_VERSION: &str = "2.20261112.01.00";
-/// YouTube's player for Apple Vision Pro, as yt-dlp's `visionos` client (December 2026): its
-/// InnerTube client number, version and User-Agent, which the media servers check as well.
-const VISION_CLIENT: &str = "101";
-const VISION_VERSION: &str = "1.02";
-const VISION_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+/// A YouTube player the audio is asked from: what InnerTube is told, and the User-Agent, which
+/// the media servers check as well. As yt-dlp's clients without JavaScript or PO token
+/// (December 2026).
+struct Player {
+    name: &'static str,
+    /// X-YouTube-Client-Name.
+    number: &'static str,
+    version: &'static str,
+    agent: &'static str,
+    /// deviceMake, deviceModel, osName, osVersion.
+    device: [&'static str; 4],
+}
+
+/// Apple Vision Pro (yt-dlp's `visionos`): the one that plays.
+const VISION: Player = Player {
+    name: "VISIONOS",
+    number: "101",
+    version: "1.02",
+    agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    device: ["Apple", "RealityDevice17,1", "visionOS", "26.5.23O471"],
+};
+/// YouTube Create for iPhone (yt-dlp's `ios_producer`): only tried by `ytcheck`, to compare.
+const PRODUCER: Player = Player {
+    name: "IOS_PRODUCER",
+    number: "92",
+    version: "0.147.945",
+    agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    device: ["Apple", "iPhone16,2", "iPhone", "18.3.2.22D82"],
+};
+const VISION_AGENT: &str = VISION.agent;
 const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 /// The TV client the signed-in pages (the liked videos) are asked with.
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
@@ -759,7 +784,7 @@ impl YouTube {
                 Some(track) => tracks.push(track),
                 None if lookups < MAX_LOOKUPS => {
                     lookups += 1;
-                    match self.player(video).await.and_then(|data| {
+                    match self.player(&VISION, video).await.and_then(|data| {
                         video_details(&data).ok_or_else(|| "not a video to play".to_owned())
                     }) {
                         Ok(track) => tracks.push(track),
@@ -780,30 +805,31 @@ impl YouTube {
 
     /// The audio of `video`: AAC in fragmented MP4, fetched in byte ranges.
     pub async fn stream(&self, video: &str) -> Result<Stream, String> {
-        aac_stream(&self.player(video).await?)
+        aac_stream(&self.player(&VISION, video).await?)
     }
 
-    /// What YouTube's player (the one for Apple Vision) says about `video`.
-    async fn player(&self, video: &str) -> Result<Value, String> {
+    /// What one of YouTube's players says about `video`.
+    async fn player(&self, player: &Player, video: &str) -> Result<Value, String> {
         if !valid_id(video) {
             return Err("not a YouTube video id".into());
         }
         let visitor = self.visitor().await;
+        let [make, model, os, os_version] = player.device;
         let body = json!({
             "context": {"client": {
-                "clientName": "VISIONOS", "clientVersion": VISION_VERSION, "deviceMake": "Apple",
-                "deviceModel": "RealityDevice17,1", "userAgent": VISION_AGENT,
-                "osName": "visionOS", "osVersion": "26.5.23O471", "visitorData": visitor, "hl": "ru",
+                "clientName": player.name, "clientVersion": player.version, "deviceMake": make,
+                "deviceModel": model, "userAgent": player.agent, "osName": os,
+                "osVersion": os_version, "visitorData": visitor, "hl": "ru",
             }},
             "videoId": video,
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
         let headers = [
-            ("X-YouTube-Client-Name", VISION_CLIENT),
-            ("X-YouTube-Client-Version", VISION_VERSION),
+            ("X-YouTube-Client-Name", player.number),
+            ("X-YouTube-Client-Version", player.version),
         ];
-        self.post_as("player", VISION_AGENT, &headers, &body).await
+        self.post_as("player", player.agent, &headers, &body).await
     }
 
     // ---- the sign-in ----
@@ -1182,38 +1208,76 @@ impl YouTube {
     }
 
     /// `soundiya ytcheck`: what each YouTube list gives on this speaker, one line each.
-    /// Whether the media servers give the audio of `video` past its first minute: a range from
-    /// the middle of the file, as the player asks for it after a seek.
-    async fn check_audio(&self, video: &str) -> String {
-        let stream = match self.stream(video).await {
-            Ok(stream) => stream,
-            Err(e) => return format!("ошибка — {e}"),
-        };
+    /// Whether the media servers give the audio of `video` past its first minute, for each
+    /// player: read from the start in the player's ranges (as playing and a seek forward do),
+    /// then a range from the middle at once (as a jump would).
+    async fn check_audio(&self, video: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for player in [&VISION, &PRODUCER] {
+            let found = self
+                .player(player, video)
+                .await
+                .and_then(|data| aac_stream(&data));
+            let text = match found {
+                Ok(stream) => self.read_audio(player, &stream).await,
+                Err(e) => format!("ошибка — {e}"),
+            };
+            lines.push(format!("аудио {}: {text}", player.name));
+        }
+        lines
+    }
+
+    async fn read_audio(&self, player: &Player, stream: &Stream) -> String {
+        const STEP: u64 = 256 << 10;
+        const IN_ORDER: u64 = 2 << 20;
         let length = stream.ranged.unwrap_or(0);
-        if length < 2 << 20 {
-            return format!("AAC, {} КБ: середину не проверить", length >> 10);
-        }
-        let start = length / 2;
-        let answer = self
-            .media
-            .get(&stream.url)
-            .header(
-                reqwest::header::RANGE,
-                format!("bytes={start}-{}", start + (64 << 10) - 1),
-            )
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await;
-        match answer {
-            Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-                format!(
-                    "AAC, {:.1} МБ, середина отдаётся",
-                    length as f64 / f64::from(1 << 20)
-                )
+        let range = |start: u64, end: u64| async move {
+            let answer = self
+                .media
+                .get(&stream.url)
+                .header(reqwest::header::USER_AGENT, player.agent)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let status = answer.status();
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!("HTTP {status}"));
             }
-            Ok(r) => format!("середина не отдаётся — HTTP {}", r.status()),
-            Err(e) => format!("ошибка — {}", e.without_url()),
+            answer
+                .bytes()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.without_url().to_string())
+        };
+        let throttled =
+            reqwest::Url::parse(&stream.url).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "n"));
+        let mut text = format!(
+            "AAC {:.1} МБ{}",
+            length as f64 / f64::from(1 << 20),
+            if throttled { ", в ссылке n" } else { "" }
+        );
+        let until = IN_ORDER.min(length);
+        let mut at = 0;
+        while at < until {
+            if let Err(e) = range(at, (at + STEP).min(length) - 1).await {
+                text += &format!(" · подряд: отказ на {} КБ — {e}", at >> 10);
+                break;
+            }
+            at += STEP;
         }
+        if at >= until {
+            text += &format!(" · подряд {:.1} МБ: ок", until as f64 / f64::from(1 << 20));
+        }
+        if length > 2 * IN_ORDER {
+            let start = length / 2;
+            text += &match range(start, start + (64 << 10) - 1).await {
+                Ok(()) => " · середина сразу: ок".to_owned(),
+                Err(e) => format!(" · середина сразу: {e}"),
+            };
+        }
+        text
     }
 
     pub async fn check(&self) -> String {
@@ -1237,7 +1301,7 @@ impl YouTube {
         };
         let mut lines = vec![line("поиск", &search, title), line("микс", &mix, title)];
         if let Some(video) = &seed {
-            lines.push(format!("аудио: {}", self.check_audio(video).await));
+            lines.extend(self.check_audio(video).await);
         }
         if self.status()["signed_in"] == true {
             lines.push(line("лайки", &self.liked(MAX_LIKED).await, title));
