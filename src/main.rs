@@ -602,7 +602,8 @@ impl App {
             };
             match stream {
                 Ok(stream) if player.is_current(generation) => {
-                    let source = player.open(generation, client.http_for(&stream), stream);
+                    let relink = client.relink(&track);
+                    let source = player.open(generation, client.http_for(&stream), stream, relink);
                     player.play_from(generation, source, from_ms);
                 }
                 Ok(_) => {}
