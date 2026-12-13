@@ -679,6 +679,20 @@ impl Client {
         self.complete(&items).await
     }
 
+    /// For a YouTube video, how to get a fresh link to its audio when the media server stops
+    /// taking the one being read (see `player::Relink`).
+    pub fn relink(&self, track: &Track) -> Option<crate::player::Relink> {
+        let video = track.youtube.clone()?;
+        let youtube = self.youtube.clone();
+        Some(std::sync::Arc::new(move || {
+            let (youtube, video) = (youtube.clone(), video.clone());
+            Box::pin(async move {
+                let stream = youtube.stream(&video).await?;
+                Ok((stream.url, stream.ranged.unwrap_or(0)))
+            })
+        }))
+    }
+
     /// Asks SoundCloud for a playable URL in the best format this player can decode.
     pub async fn stream(&self, track: &Track) -> Res<Stream> {
         if let Some(video) = &track.youtube {
