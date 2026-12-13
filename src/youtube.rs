@@ -1028,6 +1028,24 @@ impl YouTube {
 
     /// A signed-in page, asked as the YouTube TV app asks it.
     async fn browse(&self, access: &str, body: Value) -> Result<Value, String> {
+        self.signed("browse", access, body).await
+    }
+
+    /// Puts `video` into the signed-in user's liked videos (`on`) or takes it out of them.
+    pub async fn rate(&self, video: &str, on: bool) -> Result<(), String> {
+        if !valid_id(video) {
+            return Err("not a YouTube video id".into());
+        }
+        let access = self.bearer().await?;
+        let path = if on { "like/like" } else { "like/removelike" };
+        self.signed(path, &access, json!({"target": {"videoId": video}}))
+            .await?;
+        eprintln!("youtube: {} {video}", if on { "liked" } else { "unliked" });
+        Ok(())
+    }
+
+    /// A signed-in InnerTube call (`browse`, `like/like`), as the TV app makes it.
+    async fn signed(&self, path: &str, access: &str, body: Value) -> Result<Value, String> {
         let mut body = body;
         body["context"] = json!({"client": {
             "clientName": "TVHTML5", "clientVersion": TV_BROWSE_VERSION, "hl": "ru",
@@ -1035,7 +1053,7 @@ impl YouTube {
         }});
         let response = self
             .api
-            .post(format!("{API}/browse?prettyPrint=false"))
+            .post(format!("{API}/{path}?prettyPrint=false"))
             .header(reqwest::header::USER_AGENT, TV_AGENT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("X-YouTube-Client-Name", "7")
