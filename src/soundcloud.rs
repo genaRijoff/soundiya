@@ -8,6 +8,8 @@ use std::{
 };
 
 const API: &str = "https://api-v2.soundcloud.com";
+/// The documented API, for what the web player's one does not take.
+const PUBLIC_API: &str = "https://api.soundcloud.com";
 const HOME: &str = "https://soundcloud.com/";
 const ASSETS: &str = "https://a-v2.sndcdn.com/assets/";
 /// How long a kept-alive connection may wait for the next request.
@@ -405,6 +407,46 @@ impl Client {
             .await?;
         let name = value["username"].as_str().ok_or("SoundCloud rejected the token")?;
         Ok(name.to_owned())
+    }
+
+    /// Likes `track` for the signed-in user (`on`) or takes the like back, as the web player
+    /// does; the public API's `/likes/tracks/<id>` if that address is not there.
+    pub async fn like(&self, track: u64, on: bool) -> Res<()> {
+        let user = self.me().await?;
+        let (web, public) = if on {
+            (reqwest::Method::PUT, reqwest::Method::POST)
+        } else {
+            (reqwest::Method::DELETE, reqwest::Method::DELETE)
+        };
+        let done = |how: &str| {
+            let what = if on { "liked" } else { "unliked" };
+            eprintln!("soundcloud: {what} {track} ({how})");
+        };
+        let first = self
+            .call(web, &format!("{API}/users/{user}/track_likes/{track}"), &[])
+            .await;
+        match first {
+            Ok(_) => {
+                done("web");
+                Ok(())
+            }
+            Err(e) if e.contains("HTTP 404") || e.contains("HTTP 405") => {
+                eprintln!("soundcloud: the web like: {e}; trying the public API");
+                match self
+                    .call(public, &format!("{PUBLIC_API}/likes/tracks/{track}"), &[])
+                    .await
+                {
+                    Ok(_) => {
+                        done("public API");
+                        Ok(())
+                    }
+                    // Not liked in the first place: nothing to take back.
+                    Err(e) if !on && e.contains("HTTP 404") => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn liked_tracks(&self, limit: usize) -> Res<Vec<Track>> {
