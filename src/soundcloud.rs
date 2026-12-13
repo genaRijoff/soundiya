@@ -84,10 +84,12 @@ impl Track {
         for byte in video.bytes() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
+        // Titles on YouTube may run over several lines: one line here, as everywhere else.
+        let one_line = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
         Track {
             id: (hash & ((1 << 52) - 1)) | (1 << 52),
-            title,
-            artist,
+            title: one_line(title),
+            artist: one_line(artist),
             duration_ms,
             art,
             url: format!("https://www.youtube.com/watch?v={video}"),
