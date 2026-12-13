@@ -1,9 +1,12 @@
 //! YouTube as a second source next to SoundCloud: search, the signed-in user's liked videos and
 //! their audio. The sign-in is a TV's ("enter the code at google.com/device"); its token stays in
-//! the state directory (0600) and goes nowhere but to Google. Streams come from the Android VR
-//! player, which gives direct links without running YouTube's JavaScript; the AAC track (itag
-//! 140) is fragmented MP4, the shape the player already takes from SoundCloud's HLS segments.
-//! The approach and the client identities follow YaJarvis (MIT, github.com/newfpv/YaJarvis).
+//! the state directory (0600) and goes nowhere but to Google. Streams come from the Apple Vision
+//! player, which gives direct links without running YouTube's JavaScript and without a PO token;
+//! the AAC track (itag 140) is fragmented MP4, the shape the player already takes from
+//! SoundCloud's HLS segments. The approach follows YaJarvis (MIT, github.com/newfpv/YaJarvis);
+//! the player's identity, yt-dlp's `visionos` client (Unlicense, github.com/yt-dlp/yt-dlp). The
+//! Android VR player (1.65.10) used before has its audio refused (HTTP 403) since August 2026,
+//! after the first minute or so.
 use crate::soundcloud::{Codec, Stream, Track};
 use serde_json::{Value, json};
 use std::{
@@ -17,8 +20,11 @@ const API: &str = "https://www.youtube.com/youtubei/v1";
 const OAUTH: &str = "https://www.youtube.com/o/oauth2";
 const WEB_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0 Safari/537.36";
 const WEB_VERSION: &str = "2.20261112.01.00";
-const VR_VERSION: &str = "1.65.10";
-const VR_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+/// YouTube's player for Apple Vision Pro, as yt-dlp's `visionos` client (December 2026): its
+/// InnerTube client number, version and User-Agent, which the media servers check as well.
+const VISION_CLIENT: &str = "101";
+const VISION_VERSION: &str = "1.02";
+const VISION_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 /// The TV client the signed-in pages (the liked videos) are asked with.
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
@@ -610,7 +616,7 @@ impl YouTube {
             .connect_timeout(Duration::from_secs(15))
             .no_proxy()
             // The media servers check that the audio is fetched by the player that asked for it.
-            .user_agent(VR_AGENT)
+            .user_agent(VISION_AGENT)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -652,10 +658,25 @@ impl YouTube {
 
     /// An InnerTube call (`search`, `player`).
     async fn post(&self, path: &str, agent: &str, body: &Value) -> Result<Value, String> {
-        let response = self
+        self.post_as(path, agent, &[], body).await
+    }
+
+    /// An InnerTube call with the headers that name the client.
+    async fn post_as(
+        &self,
+        path: &str,
+        agent: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<Value, String> {
+        let mut request = self
             .api
             .post(format!("{API}/{path}?prettyPrint=false"))
-            .header(reqwest::header::USER_AGENT, agent)
+            .header(reqwest::header::USER_AGENT, agent);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
@@ -762,7 +783,7 @@ impl YouTube {
         aac_stream(&self.player(video).await?)
     }
 
-    /// What YouTube's player (the one for Android VR) says about `video`.
+    /// What YouTube's player (the one for Apple Vision) says about `video`.
     async fn player(&self, video: &str) -> Result<Value, String> {
         if !valid_id(video) {
             return Err("not a YouTube video id".into());
@@ -770,15 +791,19 @@ impl YouTube {
         let visitor = self.visitor().await;
         let body = json!({
             "context": {"client": {
-                "clientName": "ANDROID_VR", "clientVersion": VR_VERSION, "deviceMake": "Oculus",
-                "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android",
-                "osVersion": "12L", "visitorData": visitor, "hl": "ru",
+                "clientName": "VISIONOS", "clientVersion": VISION_VERSION, "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1", "userAgent": VISION_AGENT,
+                "osName": "visionOS", "osVersion": "26.5.23O471", "visitorData": visitor, "hl": "ru",
             }},
             "videoId": video,
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-        self.post("player", VR_AGENT, &body).await
+        let headers = [
+            ("X-YouTube-Client-Name", VISION_CLIENT),
+            ("X-YouTube-Client-Version", VISION_VERSION),
+        ];
+        self.post_as("player", VISION_AGENT, &headers, &body).await
     }
 
     // ---- the sign-in ----
@@ -1139,6 +1164,40 @@ impl YouTube {
     }
 
     /// `soundiya ytcheck`: what each YouTube list gives on this speaker, one line each.
+    /// Whether the media servers give the audio of `video` past its first minute: a range from
+    /// the middle of the file, as the player asks for it after a seek.
+    async fn check_audio(&self, video: &str) -> String {
+        let stream = match self.stream(video).await {
+            Ok(stream) => stream,
+            Err(e) => return format!("ошибка — {e}"),
+        };
+        let length = stream.ranged.unwrap_or(0);
+        if length < 2 << 20 {
+            return format!("AAC, {} КБ: середину не проверить", length >> 10);
+        }
+        let start = length / 2;
+        let answer = self
+            .media
+            .get(&stream.url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={start}-{}", start + (64 << 10) - 1),
+            )
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        match answer {
+            Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                format!(
+                    "AAC, {:.1} МБ, середина отдаётся",
+                    length as f64 / f64::from(1 << 20)
+                )
+            }
+            Ok(r) => format!("середина не отдаётся — HTTP {}", r.status()),
+            Err(e) => format!("ошибка — {}", e.without_url()),
+        }
+    }
+
     pub async fn check(&self) -> String {
         fn line<T>(name: &str, found: &Result<Vec<T>, String>, first: impl Fn(&T) -> String) -> String {
             match found {
@@ -1159,6 +1218,9 @@ impl YouTube {
             None => Err("нет видео для микса".into()),
         };
         let mut lines = vec![line("поиск", &search, title), line("микс", &mix, title)];
+        if let Some(video) = &seed {
+            lines.push(format!("аудио: {}", self.check_audio(video).await));
+        }
         if self.status()["signed_in"] == true {
             lines.push(line("лайки", &self.liked(MAX_LIKED).await, title));
             // A list that comes out empty or short: how its page is built, to see why.
