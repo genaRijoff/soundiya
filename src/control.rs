@@ -388,6 +388,18 @@ async fn handle(
             signed_in(context)?;
             Ok(listing(&context.client.liked_tracks(100).await?))
         }
+        // `LIKE sc <track id>` or `LIKE yt <video id>`, and `UNLIKE`: the signed-in user's likes.
+        command @ ("LIKE" | "UNLIKE") => {
+            let on = command == "LIKE";
+            match like_target(argument)? {
+                Liked::SoundCloud(id) => {
+                    signed_in(context)?;
+                    context.client.like(id, on).await?;
+                }
+                Liked::YouTube(video) => context.client.youtube.rate(&video, on).await?,
+            }
+            Ok(if on { "liked" } else { "unliked" }.into())
+        }
         "SIMILAR" => {
             let id: u64 = argument
                 .parse()
@@ -508,9 +520,37 @@ fn volume_target(argument: &str, current: u16) -> Option<u16> {
     }
 }
 
+/// What `LIKE` and `UNLIKE` take.
+#[derive(Debug, PartialEq)]
+enum Liked {
+    SoundCloud(u64),
+    YouTube(String),
+}
+
+fn like_target(argument: &str) -> Result<Liked, String> {
+    let wrong = || "like takes sc <track id> or yt <video id>".to_owned();
+    match argument.split_once(' ').ok_or_else(wrong)? {
+        ("sc", id) => id.parse().map(Liked::SoundCloud).map_err(|_| wrong()),
+        ("yt", id) if crate::youtube::valid_id(id) => Ok(Liked::YouTube(id.to_owned())),
+        _ => Err(wrong()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{pump, track_ids, video_ids, volume_target};
+    use super::{Liked, like_target, pump, track_ids, video_ids, volume_target};
+
+    #[test]
+    fn like_takes_a_source_and_its_id() {
+        assert_eq!(like_target("sc 123456"), Ok(Liked::SoundCloud(123456)));
+        assert_eq!(
+            like_target("yt dQw4w9WgXcQ"),
+            Ok(Liked::YouTube("dQw4w9WgXcQ".into()))
+        );
+        for bad in ["", "sc", "sc x", "yt", "yt ../x", "yt a b", "vk 1", "sc -1"] {
+            assert!(like_target(bad).is_err(), "{bad}");
+        }
+    }
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
