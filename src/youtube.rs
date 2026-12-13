@@ -438,6 +438,64 @@ fn tile_lines(tile: &Value) -> Vec<String> {
     out
 }
 
+/// The endpoint of a page's first tab (`tabRenderer` → `endpoint` → `browseEndpoint`), as
+/// a body to browse it; `None` if the page has no tabs to open.
+fn first_tab(page: &Value) -> Option<Value> {
+    let tab = find(page, "tabRenderer", 0)?;
+    let endpoint = find(tab, "browseEndpoint", 0)?;
+    let id = endpoint["browseId"].as_str()?;
+    let mut body = json!({"browseId": id});
+    if let Some(params) = endpoint["params"].as_str() {
+        body["params"] = json!(params);
+    }
+    Some(body)
+}
+
+/// The blocks of a page and how many of each ("tileRenderer 12, tabRenderer 4"), the kinds
+/// of its tiles, and whether it goes on: how it is built, without any of its texts.
+fn shape(page: &Value) -> String {
+    fn walk(
+        value: &Value,
+        depth: usize,
+        blocks: &mut std::collections::BTreeMap<String, usize>,
+        kinds: &mut std::collections::BTreeMap<String, usize>,
+    ) {
+        if depth > 40 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key.ends_with("Renderer") || key.ends_with("ViewModel") {
+                        *blocks.entry(key.clone()).or_default() += 1;
+                    }
+                    if key == "contentType"
+                        && let Some(kind) = child.as_str()
+                    {
+                        *kinds.entry(kind.trim_start_matches("TILE_CONTENT_TYPE_").to_owned()).or_default() += 1;
+                    }
+                    walk(child, depth + 1, blocks, kinds);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, depth + 1, blocks, kinds)),
+            _ => {}
+        }
+    }
+    let (mut blocks, mut kinds) = Default::default();
+    walk(page, 0, &mut blocks, &mut kinds);
+    let list = |map: &std::collections::BTreeMap<String, usize>| {
+        let mut items: Vec<_> = map.iter().collect();
+        items.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        items.iter().take(14).map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "{}; плитки: {}; дальше: {}",
+        list(&blocks),
+        if kinds.is_empty() { "нет".to_owned() } else { list(&kinds) },
+        if continuation(page).is_some() { "есть" } else { "нет" }
+    )
+}
+
 /// The token of a playlist page's next page.
 fn continuation(page: &Value) -> Option<String> {
     fn walk(value: &Value, depth: usize) -> Option<String> {
@@ -989,9 +1047,20 @@ impl YouTube {
         let access = self.bearer().await?;
         let mut tracks = Vec::new();
         let mut body = json!({"browseId": browse_id});
+        let mut opened_tab = false;
         for _ in 0..MAX_PAGES {
             let page = self.browse(&access, body).await?;
             playlist_results(&page, &mut tracks, limit);
+            // A page of tabs ("Все", then a tab per channel) with no videos of its own: the
+            // videos are in its first tab, asked for on their own.
+            if tracks.is_empty()
+                && !opened_tab
+                && let Some(tab) = first_tab(&page)
+            {
+                opened_tab = true;
+                body = tab;
+                continue;
+            }
             match continuation(&page) {
                 Some(token) if tracks.len() < limit => body = json!({"continuation": token}),
                 _ => break,
@@ -1057,6 +1126,18 @@ impl YouTube {
         Ok(tracks)
     }
 
+    /// How a signed-in page is built, for `ytcheck`: which blocks came and how many (never
+    /// their texts), to see why a list comes out empty.
+    async fn page_shape(&self, browse_id: &str) -> String {
+        match self.bearer().await {
+            Ok(access) => match self.browse(&access, json!({"browseId": browse_id})).await {
+                Ok(page) => shape(&page),
+                Err(e) => format!("ошибка — {e}"),
+            },
+            Err(e) => format!("ошибка — {e}"),
+        }
+    }
+
     /// `soundiya ytcheck`: what each YouTube list gives on this speaker, one line each.
     pub async fn check(&self) -> String {
         fn line<T>(name: &str, found: &Result<Vec<T>, String>, first: impl Fn(&T) -> String) -> String {
@@ -1080,15 +1161,30 @@ impl YouTube {
         let mut lines = vec![line("поиск", &search, title), line("микс", &mix, title)];
         if self.status()["signed_in"] == true {
             lines.push(line("лайки", &self.liked(MAX_LIKED).await, title));
-            lines.push(line("подписки", &self.subscriptions(MAX_FEED).await, title));
-            lines.push(line("рекомендации", &self.recommended(MAX_FEED).await, title));
-            lines.push(line("история", &self.history(MAX_FEED).await, title));
+            // A list that comes out empty or short: how its page is built, to see why.
+            for (name, page, found) in [
+                ("подписки", "FEsubscriptions", self.subscriptions(MAX_FEED).await),
+                ("рекомендации", "FEwhat_to_watch", self.recommended(MAX_FEED).await),
+                ("история", "FEhistory", self.history(MAX_FEED).await),
+            ] {
+                let few = found.as_ref().is_ok_and(|t| t.len() < 3);
+                let mut text = line(name, &found, title);
+                if few {
+                    text += &format!(" · разметка: {}", self.page_shape(page).await);
+                }
+                lines.push(text);
+            }
             let playlists = self.playlists(50).await;
-            lines.push(line("плейлисты", &playlists, |p: &Playlist| p.title.clone()));
-            if let Ok(first) = playlists.as_ref().map(|p| p.first().cloned())
-                && let Some(first) = first
-            {
-                lines.push(line("плейлист «первый»", &self.playlist(&first.id, 50).await, title));
+            lines.push(line("плейлисты", &playlists, |p: &Playlist| {
+                format!("{} [{}]", p.title, p.id.get(..2).unwrap_or(""))
+            }));
+            for playlist in playlists.iter().flatten().take(3) {
+                let found = self.playlist(&playlist.id, 50).await;
+                let mut text = line(&format!("плейлист «{}»", playlist.title), &found, title);
+                if found.as_ref().is_ok_and(|t| t.is_empty()) {
+                    text += &format!(" · разметка: {}", self.page_shape(&format!("VL{}", playlist.id)).await);
+                }
+                lines.push(text);
             }
         } else {
             lines.push("вход: нет — лайки, подписки, рекомендации, история и плейлисты после входа".into());
@@ -1309,6 +1405,31 @@ mod tests {
             verification_url(&json!({})),
             "https://www.google.com/device"
         );
+    }
+
+    /// The TV's subscriptions: tabs ("Все", a tab per channel) whose videos come on their own.
+    #[test]
+    fn a_page_of_tabs_opens_its_first_tab_and_its_shape_has_no_texts() {
+        let page = json!({"contents": {"tvBrowseRenderer": {"content": {"tvSecondaryNavRenderer": {"sections": [
+            {"tvSecondaryNavSectionRenderer": {"tabs": [
+                {"tabRenderer": {"title": "Все", "endpoint": {"browseEndpoint": {"browseId": "FEsubscriptions", "params": "EgIIAQ%3D%3D"}}}},
+                {"tabRenderer": {"title": "Канал Олега", "endpoint": {"browseEndpoint": {"browseId": "UCxyz"}}}},
+            ]}},
+        ]}}}}});
+        assert_eq!(first_tab(&page), Some(json!({"browseId": "FEsubscriptions", "params": "EgIIAQ%3D%3D"})));
+        assert_eq!(first_tab(&json!({"contents": {}})), None);
+        let built = shape(&page);
+        assert!(built.starts_with("tabRenderer 2, "), "{built}");
+        assert!(built.contains("tvBrowseRenderer 1") && built.ends_with("плитки: нет; дальше: нет"), "{built}");
+        assert!(!built.contains("Олег") && !built.contains("UCxyz") && !built.contains("Все"), "{built}");
+        let tiles = json!({"items": [{"tileRenderer": {"contentType": "TILE_CONTENT_TYPE_VIDEO"}}, {"tileRenderer": {"contentType": "TILE_CONTENT_TYPE_CHANNEL"}}]});
+        assert!(shape(&tiles).contains("плитки: CHANNEL 1, VIDEO 1"));
+    }
+
+    #[test]
+    fn titles_come_on_one_line() {
+        let track = Track::from_youtube("aaaaaaaaaaa".into(), "Шадэ, Мот\nХИТЫ 2026  #хиты".into(), " A\tB ".into(), 1, String::new());
+        assert_eq!((track.title.as_str(), track.artist.as_str()), ("Шадэ, Мот ХИТЫ 2026 #хиты", "A B"));
     }
 
     #[test]
