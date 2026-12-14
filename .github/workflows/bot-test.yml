@@ -1,0 +1,109 @@
+# A test build: every push to the test branch puts its patches on top of the latest upstream
+# release, runs the tests, builds ARMv7 and publishes pre-release <tag>-bot-test.<run>. A
+# pre-release is never "latest", so soundiya-tg does not offer it; it is installed by hand.
+name: bot test build
+
+on:
+  push:
+    branches: [test]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bot-test
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UPSTREAM: ShadowBlade83/soundiya
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream
+        id: plan
+        run: |
+          set -euo pipefail
+          up=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          [[ $up =~ ^v[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "::error::unexpected upstream tag: $up"; exit 1; }
+          tag="$up-bot-test.$GITHUB_RUN_NUMBER"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag exists without a release: delete the tag or run with a revision"
+            exit 1
+          fi
+          { echo "skip=false"; echo "up=$up"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+
+      - name: Apply patches
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          UP: ${{ steps.plan.outputs.up }}
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          bash .github/bot-release.sh "https://github.com/$UPSTREAM.git" "$UP" .build
+
+      - name: Cache ARM toolchain
+        if: steps.plan.outputs.skip == 'false'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: ~/.cache/spotiya
+          key: spotiya-${{ hashFiles('.build/scripts/bootstrap-arm.sh') }}
+
+      - name: Test and build
+        if: steps.plan.outputs.skip == 'false'
+        working-directory: .build
+        env:
+          # `soundiya version` names the release it was built as.
+          SOUNDIYA_RELEASE: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # GitHub's own Ubuntu mirror (azure.archive.ubuntu.com) sometimes does not resolve for
+          # hours: then Ubuntu's main archive is used instead.
+          for try in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev; then break; fi
+            echo "apt failed (try $try); using archive.ubuntu.com"
+            echo "http://archive.ubuntu.com/ubuntu/" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            sleep 10
+          done
+          dpkg -s libasound2-dev >/dev/null
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --target armv7-unknown-linux-gnueabihf
+          # Upstream keeps its scripts without the executable bit; build-arm.sh runs check-arm-abi.sh directly.
+          chmod +x scripts/*.sh
+          cargo test --locked --bin soundiya
+          sh scripts/bootstrap-arm.sh
+          sh scripts/build-arm.sh
+          sh scripts/package.sh
+
+      - name: Publish
+        if: steps.plan.outputs.skip == 'false'
+        working-directory: .build
+        env:
+          UP: ${{ steps.plan.outputs.up }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          patches=$(git log --reverse --format='- %s' "refs/upstream/$UP..HEAD")
+          git tag -a "$TAG" -m "soundiya $UP + test patches"
+          git push origin "refs/tags/$TAG"
+          cp dist/soundiya-armv7.tar.gz "dist/soundiya-mini1-bot-$TAG.tar.gz"
+          notes="Test build: upstream [$UP](https://github.com/$UPSTREAM/releases/tag/$UP) with the patches of the test branch:
+          $patches
+
+          A pre-release: soundiya-tg does not offer it. The files match the upstream release layout."
+          cd dist/soundiya-armv7
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "$TAG" --notes "$notes" \
+            SHA256SUMS soundiya install.sh run.sh start.sh stop.sh S99soundiya \
+            "../soundiya-mini1-bot-$TAG.tar.gz"
