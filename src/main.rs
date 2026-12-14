@@ -8,6 +8,7 @@ mod ducking;
 mod fmp4;
 mod buttons;
 mod mailbox;
+mod meter;
 mod mixer;
 mod player;
 mod rawfake;
