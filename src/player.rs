@@ -7,7 +7,6 @@
 use crate::{
     ducking::{CHANNELS, Ducking, Gain},
     fmp4,
-    meter::Meter,
     soundcloud::{Codec, Stream},
 };
 use alsa::{
@@ -798,8 +797,6 @@ struct Output {
     track_rate: u32,
     frames: u64,
     resampler: Option<Resampler>,
-    /// Sound levels for an LED ring, as the frames are heard.
-    meter: Meter,
 }
 impl Output {
     fn open(device: &str, track_rate: u32) -> Result<Self, String> {
@@ -829,12 +826,10 @@ impl Output {
             track_rate,
             frames: 0,
             resampler: (rate != track_rate).then(|| Resampler::new(track_rate, rate)),
-            meter: Meter::new(),
         })
     }
     fn write(&mut self, mut data: &[i16]) -> Result<(), String> {
         let io = self.pcm.io_i16().map_err(|e| format!("audio: {e}"))?;
-        let written = data;
         while !data.is_empty() {
             match io.writei(data) {
                 Ok(frames) => {
@@ -847,9 +842,6 @@ impl Output {
                     .map_err(|e| format!("audio write: {e}"))?,
             }
         }
-        self.meter.feed(written, self.rate, self.frames);
-        let queued = self.pcm.delay().map_or(0, |frames| frames.max(0) as u64);
-        self.meter.heard(self.frames.saturating_sub(queued));
         Ok(())
     }
 }
