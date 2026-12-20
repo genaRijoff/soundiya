@@ -271,7 +271,8 @@ fn command_line(command: &str, argument: &str) -> Result<(), String> {
     let mut socket = UnixStream::connect(voice::CONTROL)
         .map_err(|_| "soundiya is not running; start it with /data/opt/soundiya/start.sh".to_owned())?;
     socket
-        .set_read_timeout(Some(Duration::from_secs(40)))
+        // `ytcheck` asks YouTube a good deal (lists, audio, HLS): it may take longer.
+        .set_read_timeout(Some(Duration::from_secs(if command == "YTCHECK" { 150 } else { 40 })))
         .map_err(|e| e.to_string())?;
     writeln!(socket, "{command} {argument}").map_err(|e| e.to_string())?;
     socket
