@@ -50,6 +50,10 @@ const PRODUCER: Player = Player {
     device: ["Apple", "iPhone16,2", "iPhone", "18.3.2.22D82"],
 };
 const VISION_AGENT: &str = VISION.agent;
+/// The players a refused link is asked for again, in turn. In December 2026 the media servers
+/// began to refuse Apple Vision's links past their first megabyte, a new one at the same place
+/// too: YouTube Create goes first, then Apple Vision again.
+const RELINK: [&Player; 2] = [&PRODUCER, &VISION];
 const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 /// The TV client the signed-in pages (the liked videos) are asked with.
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
@@ -592,6 +596,49 @@ fn aac_stream(data: &Value) -> Result<Stream, String> {
     })
 }
 
+/// What a player's answer offers, for `ytcheck` when there is no AAC: each format's itag and
+/// type, and whether there is an HLS playlist.
+fn formats_of(data: &Value) -> String {
+    let streaming = &data["streamingData"];
+    let mut kinds: Vec<String> = ["formats", "adaptiveFormats"]
+        .iter()
+        .flat_map(|list| streaming[list].as_array().into_iter().flatten())
+        .map(|f| {
+            let mime = f["mimeType"].as_str().unwrap_or("?");
+            let kind = mime.split(';').next().unwrap_or(mime);
+            format!("{} {kind}", f["itag"].as_u64().unwrap_or(0))
+        })
+        .collect();
+    if streaming["hlsManifestUrl"].is_string() {
+        kinds.push("HLS".into());
+    }
+    if kinds.is_empty() {
+        "ничего".into()
+    } else {
+        kinds.join(", ")
+    }
+}
+
+/// A video's id from a link (`watch?v=`, `youtu.be/`, `shorts/`, YouTube Music) or the id
+/// itself.
+pub fn video_of(text: &str) -> Option<String> {
+    let text = text.trim();
+    if valid_id(text) {
+        return Some(text.to_owned());
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.").trim_start_matches("m.");
+    let id = match host {
+        "youtu.be" => url.path().trim_start_matches('/').to_owned(),
+        "youtube.com" | "music.youtube.com" => match url.path() {
+            "/watch" => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
+            path => path.strip_prefix("/shorts/")?.to_owned(),
+        },
+        _ => return None,
+    };
+    valid_id(&id).then_some(id)
+}
+
 /// Only YouTube's own media servers, over HTTPS.
 fn media_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
@@ -806,6 +853,23 @@ impl YouTube {
     /// The audio of `video`: AAC in fragmented MP4, fetched in byte ranges.
     pub async fn stream(&self, video: &str) -> Result<Stream, String> {
         aac_stream(&self.player(&VISION, video).await?)
+    }
+
+    /// A new link to `video`'s audio after one was refused: the `turn`th of `RELINK`'s players
+    /// (in a circle), with its User-Agent, which its media server checks.
+    pub async fn fresh_stream(&self, video: &str, turn: usize) -> Result<crate::player::Fresh, String> {
+        let player = RELINK[turn % RELINK.len()];
+        let stream = self
+            .player(player, video)
+            .await
+            .and_then(|data| aac_stream(&data))
+            .map_err(|e| format!("{}: {e}", player.name))?;
+        Ok(crate::player::Fresh {
+            url: stream.url,
+            length: stream.ranged.unwrap_or(0),
+            agent: Some(player.agent),
+            via: player.name,
+        })
     }
 
     /// What one of YouTube's players says about `video`.
@@ -1214,12 +1278,11 @@ impl YouTube {
     async fn check_audio(&self, video: &str) -> Vec<String> {
         let mut lines = Vec::new();
         for player in [&VISION, &PRODUCER] {
-            let found = self
-                .player(player, video)
-                .await
-                .and_then(|data| aac_stream(&data));
-            let text = match found {
-                Ok(stream) => self.read_audio(player, &stream).await,
+            let text = match self.player(player, video).await {
+                Ok(data) => match aac_stream(&data) {
+                    Ok(stream) => self.read_audio(player, &stream).await,
+                    Err(e) => format!("ошибка — {e} · есть: {}", formats_of(&data)),
+                },
                 Err(e) => format!("ошибка — {e}"),
             };
             lines.push(format!("аудио {}: {text}", player.name));
@@ -1231,6 +1294,7 @@ impl YouTube {
         const STEP: u64 = 256 << 10;
         const IN_ORDER: u64 = 2 << 20;
         let length = stream.ranged.unwrap_or(0);
+        // How many bytes a range brought (fewer than asked: the end of the file).
         let range = |start: u64, end: u64| async move {
             let answer = self
                 .media
@@ -1248,36 +1312,53 @@ impl YouTube {
             answer
                 .bytes()
                 .await
-                .map(|_| ())
+                .map(|b| b.len() as u64)
                 .map_err(|e| e.without_url().to_string())
         };
         let throttled =
             reqwest::Url::parse(&stream.url).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "n"));
-        let mut text = format!(
-            "AAC {:.1} МБ{}",
-            length as f64 / f64::from(1 << 20),
-            if throttled { ", в ссылке n" } else { "" }
-        );
-        let until = IN_ORDER.min(length);
+        let size = if length > 0 {
+            format!("{:.1} МБ", length as f64 / f64::from(1 << 20))
+        } else {
+            "длина не указана".to_owned()
+        };
+        let mut text = format!("AAC {size}{}", if throttled { ", в ссылке n" } else { "" });
+        // Read in order as far as `IN_ORDER` (past the first megabyte), or to the end.
+        let until = if length > 0 { IN_ORDER.min(length) } else { IN_ORDER };
         let mut at = 0;
+        let mut refused = false;
         while at < until {
-            if let Err(e) = range(at, (at + STEP).min(length) - 1).await {
-                text += &format!(" · подряд: отказ на {} КБ — {e}", at >> 10);
-                break;
+            let end = if length > 0 { (at + STEP).min(length) } else { at + STEP } - 1;
+            match range(at, end).await {
+                Ok(got) => {
+                    at += got;
+                    if got < end + 1 - (at - got) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    text += &format!(" · подряд: отказ на {} КБ — {e}", at >> 10);
+                    refused = true;
+                    break;
+                }
             }
-            at += STEP;
         }
-        if at >= until {
-            text += &format!(" · подряд {:.1} МБ: ок", until as f64 / f64::from(1 << 20));
+        if !refused {
+            text += &format!(" · подряд {:.1} МБ: ок", at as f64 / f64::from(1 << 20));
         }
         if length > 2 * IN_ORDER {
             let start = length / 2;
             text += &match range(start, start + (64 << 10) - 1).await {
-                Ok(()) => " · середина сразу: ок".to_owned(),
+                Ok(_) => " · середина сразу: ок".to_owned(),
                 Err(e) => format!(" · середина сразу: {e}"),
             };
         }
         text
+    }
+
+    /// `ytcheck` with a video given: only its audio, from each player.
+    pub async fn check_video(&self, video: &str) -> String {
+        self.check_audio(video).await.join(" | ")
     }
 
     pub async fn check(&self) -> String {
@@ -1365,6 +1446,43 @@ impl YouTube {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_is_found_in_its_links() {
+        let id = "dQw4w9WgXcQ";
+        for link in [
+            "dQw4w9WgXcQ",
+            " https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42 ",
+            "https://youtube.com/watch?list=PL1&v=dQw4w9WgXcQ",
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?si=abc",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+        ] {
+            assert_eq!(video_of(link).as_deref(), Some(id), "{link}");
+        }
+        for bad in ["", "dQw4w9WgXc", "https://example.com/watch?v=dQw4w9WgXcQ", "https://youtu.be/../x",
+                    "https://www.youtube.com/watch?v=bad", "https://www.youtube.com/channel/dQw4w9WgXcQ"] {
+            assert_eq!(video_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_a_player_offers_is_listed_when_there_is_no_aac() {
+        let data = json!({"streamingData": {
+            "formats": [{"itag": 18, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""}],
+            "adaptiveFormats": [{"itag": 251, "mimeType": "audio/webm; codecs=\"opus\""}],
+            "hlsManifestUrl": "https://manifest.googlevideo.com/x"
+        }});
+        assert_eq!(formats_of(&data), "18 video/mp4, 251 audio/webm, HLS");
+        assert_eq!(formats_of(&json!({})), "ничего");
+        assert!(aac_stream(&json!({"playabilityStatus": {"status": "OK"}, "streamingData": data["streamingData"]})).is_err());
+    }
+
+    #[test]
+    fn a_refused_link_is_asked_for_again_from_youtube_create_first() {
+        assert_eq!(RELINK.map(|p| p.name), ["IOS_PRODUCER", "VISIONOS"]);
+    }
 
     #[test]
     fn labels_lengths_and_ids_are_read() {
