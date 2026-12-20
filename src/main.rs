@@ -78,6 +78,7 @@ soundiya - SoundCloud for Yandex Stations
   soundiya ytauth             the YouTube sign-in: signed in, or the code still waited for
   soundiya ytlogout           forget the YouTube sign-in
   soundiya ytcheck            what each YouTube list gives here (search, mix, likes, feeds, playlists)
+  soundiya ytcheck VIDEO      whether each YouTube player gives that video's audio (a link or id)
   soundiya talk               Alice listens now, without her name; with the Telegram bot's
                               conversations on, what is said goes to its agent (for a wake
                               word of your own)
@@ -167,7 +168,7 @@ fn main() -> ExitCode {
         "ytlikes" => command_line("YTLIKES", ""),
         "ytlogin" => command_line("YTLOGIN", ""),
         "ytauth" => command_line("YTAUTH", ""),
-        "ytcheck" => command_line("YTCHECK", ""),
+        "ytcheck" => command_line("YTCHECK", &rest),
         "ytlogout" => command_line("YTLOGOUT", ""),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
