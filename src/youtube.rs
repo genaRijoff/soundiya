@@ -596,6 +596,168 @@ fn aac_stream(data: &Value) -> Result<Stream, String> {
     })
 }
 
+/// The headers of a media answer that tell what it is, for `ytcheck`.
+fn answer_head(answer: &reqwest::Response) -> String {
+    let header = |name: reqwest::header::HeaderName| {
+        answer
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+            .chars()
+            .take(60)
+            .collect::<String>()
+    };
+    format!(
+        "{} · {} · длина {} · {}",
+        answer.status().as_u16(),
+        header(reqwest::header::CONTENT_TYPE),
+        header(reqwest::header::CONTENT_LENGTH),
+        header(reqwest::header::CONTENT_ENCODING)
+    )
+}
+
+/// What a master playlist holds.
+#[derive(Debug, Default, PartialEq)]
+struct HlsMaster {
+    variants: Vec<HlsVariant>,
+    audio: Vec<HlsAudio>,
+    /// Segments: the playlist is a media playlist itself.
+    segments: usize,
+}
+
+#[derive(Debug, PartialEq)]
+struct HlsVariant {
+    bandwidth: u64,
+    codecs: String,
+    uri: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct HlsAudio {
+    name: String,
+    uri: String,
+}
+
+impl HlsMaster {
+    /// The audio's own playlist: an audio track (the last, YouTube lists the better ones
+    /// later), or the variant with the least bandwidth; what it is, and where.
+    fn audio_playlist(&self) -> Option<(String, String)> {
+        if let Some(audio) = self.audio.last() {
+            return Some((format!("аудиодорожка «{}»", audio.name), audio.uri.clone()));
+        }
+        let smallest = self.variants.iter().min_by_key(|v| v.bandwidth)?;
+        Some((format!("вариант {} кбит/с", smallest.bandwidth / 1000), smallest.uri.clone()))
+    }
+}
+
+/// An attribute of an HLS tag line: `KEY=value` or `KEY="value"`.
+fn hls_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = line.split_once(':')?.1;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once('=')?;
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            (&quoted[..end], quoted[end + 1..].trim_start_matches(','))
+        } else {
+            let end = after.find(',').unwrap_or(after.len());
+            (&after[..end], after[end..].trim_start_matches(','))
+        };
+        if name.trim() == key {
+            return Some(value);
+        }
+        rest = next;
+    }
+    None
+}
+
+fn hls_master(text: &str) -> HlsMaster {
+    let mut found = HlsMaster::default();
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            let uri = lines.by_ref().find(|l| !l.is_empty() && !l.starts_with('#'));
+            found.variants.push(HlsVariant {
+                bandwidth: hls_attr(line, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0),
+                codecs: hls_attr(line, "CODECS").unwrap_or("?").to_owned(),
+                uri: uri.unwrap_or_default().to_owned(),
+            });
+        } else if line.starts_with("#EXT-X-MEDIA:") && hls_attr(line, "TYPE") == Some("AUDIO") {
+            if let Some(uri) = hls_attr(line, "URI") {
+                found.audio.push(HlsAudio {
+                    name: hls_attr(line, "NAME").or(hls_attr(line, "GROUP-ID")).unwrap_or("?").to_owned(),
+                    uri: uri.to_owned(),
+                });
+            }
+        } else if line.starts_with("#EXTINF:") {
+            found.segments += 1;
+        }
+    }
+    found
+}
+
+/// A media playlist: its init segment (`#EXT-X-MAP`) and its segments with their durations.
+struct HlsMedia {
+    init: Option<String>,
+    segments: Vec<(f64, String)>,
+}
+
+fn hls_media(text: &str) -> HlsMedia {
+    let mut media = HlsMedia { init: None, segments: Vec::new() };
+    let mut duration = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("#EXT-X-MAP:") {
+            media.init = hls_attr(line, "URI").map(str::to_owned);
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            duration = rest.split(',').next().and_then(|d| d.trim().parse::<f64>().ok());
+        } else if !line.is_empty() && !line.starts_with('#') {
+            media.segments.push((duration.take().unwrap_or(0.0), line.to_owned()));
+        }
+    }
+    media
+}
+
+/// The distinct values, short: " (avc1.4d401f,mp4a.40.2; mp4a.40.5)".
+fn codecs_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for value in values {
+        if !seen.contains(&value) {
+            seen.push(value);
+        }
+    }
+    if seen.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = seen.iter().take(4).copied().collect();
+    format!(" ({}{})", shown.join("; "), if seen.len() > 4 { "; …" } else { "" })
+}
+
+/// A playlist's address, relative to the one it came in.
+fn join_url(base: &str, uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base).ok()?.join(uri).ok()?;
+    media_url(url.as_str()).then(|| url.to_string()).or_else(|| {
+        // HLS playlists come from manifest.googlevideo.com too: also YouTube's own.
+        (url.scheme() == "https" && url.host_str().is_some_and(|h| h.ends_with(".youtube.com") || h.ends_with(".googlevideo.com")))
+            .then(|| url.to_string())
+    })
+}
+
+/// What a segment is, by its first bytes.
+fn container_of(bytes: &[u8]) -> String {
+    if bytes.first() == Some(&0x47) && bytes.get(188).is_none_or(|&b| b == 0x47) {
+        return "MPEG-TS".into();
+    }
+    match bytes.get(4..8) {
+        Some(b"ftyp") | Some(b"styp") | Some(b"moof") | Some(b"sidx") => return "fMP4".into(),
+        _ => {}
+    }
+    if bytes.starts_with(b"ID3") {
+        return "AAC/ID3".into();
+    }
+    let head: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("неизвестно ({})", head.join(" "))
+}
+
 /// What a player's answer offers, for `ytcheck` when there is no AAC: each format's itag and
 /// type, and whether there is an HLS playlist.
 fn formats_of(data: &Value) -> String {
@@ -1278,16 +1440,114 @@ impl YouTube {
     async fn check_audio(&self, video: &str) -> Vec<String> {
         let mut lines = Vec::new();
         for player in [&VISION, &PRODUCER] {
-            let text = match self.player(player, video).await {
-                Ok(data) => match aac_stream(&data) {
+            let answer = self.player(player, video).await;
+            let text = match &answer {
+                Ok(data) => match aac_stream(data) {
                     Ok(stream) => self.read_audio(player, &stream).await,
-                    Err(e) => format!("ошибка — {e} · есть: {}", formats_of(&data)),
+                    Err(e) => format!("ошибка — {e} · есть: {}", formats_of(data)),
                 },
                 Err(e) => format!("ошибка — {e}"),
             };
             lines.push(format!("аудио {}: {text}", player.name));
+            if let Some(hls) = answer.ok().and_then(|d| d["streamingData"]["hlsManifestUrl"].as_str().map(str::to_owned)) {
+                lines.push(format!("аудио {} HLS: {}", player.name, self.check_hls(player, &hls).await));
+            }
         }
         lines
+    }
+
+    /// One text from a media server, as `player` asks for it.
+    async fn media_text(&self, player: &Player, url: &str) -> Result<String, String> {
+        let answer = self
+            .media
+            .get(url)
+            .header(reqwest::header::USER_AGENT, player.agent)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if !answer.status().is_success() {
+            return Err(format!("HTTP {}", answer.status()));
+        }
+        answer.text().await.map_err(|e| e.without_url().to_string())
+    }
+
+    /// `ytcheck`'s look at a player's HLS: the master playlist's variants and audio tracks, the
+    /// playlist of the audio (an audio track, or the smallest variant), its first segment's
+    /// format and whether a segment 1.5 minutes in comes too.
+    async fn check_hls(&self, player: &Player, master_url: &str) -> String {
+        let master = match self.media_text(player, master_url).await {
+            Ok(text) => text,
+            Err(e) => return format!("главный плейлист: {e}"),
+        };
+        let found = hls_master(&master);
+        let mut text = format!(
+            "вариантов {}{} · аудиодорожек {}{}",
+            found.variants.len(),
+            codecs_list(found.variants.iter().map(|v| v.codecs.as_str())),
+            found.audio.len(),
+            codecs_list(found.audio.iter().map(|a| a.name.as_str())),
+        );
+        let Some((what, uri)) = found.audio_playlist() else {
+            if found.segments > 0 {
+                text += &format!(" · это сразу плейлист сегментов ({})", found.segments);
+            }
+            return text;
+        };
+        let Some(media_url) = join_url(master_url, &uri) else {
+            return text + " · непонятный адрес плейлиста";
+        };
+        let media = match self.media_text(player, &media_url).await {
+            Ok(media) => media,
+            Err(e) => return text + &format!(" · плейлист ({what}): {e}"),
+        };
+        let parts = hls_media(&media);
+        let minutes = parts.segments.iter().map(|(d, _)| d).sum::<f64>() / 60.0;
+        text += &format!(
+            " · плейлист ({what}): {} сегм., {minutes:.1} мин{}",
+            parts.segments.len(),
+            if parts.init.is_some() { ", EXT-X-MAP" } else { "" }
+        );
+        let first = parts.init.clone().or_else(|| parts.segments.first().map(|(_, u)| u.clone()));
+        let Some(first) = first.and_then(|u| join_url(&media_url, &u)) else {
+            return text;
+        };
+        text += &match self.media_bytes(player, &first).await {
+            Ok(bytes) => format!(" · первый: {} {} КБ", container_of(&bytes), bytes.len() >> 10),
+            Err(e) => format!(" · первый: {e}"),
+        };
+        let mut at = 0.0;
+        let later = parts.segments.iter().find(|(d, _)| {
+            at += d;
+            at > 90.0
+        });
+        if let Some(later) = later.and_then(|(_, u)| join_url(&media_url, u)) {
+            text += &match self.media_bytes(player, &later).await {
+                Ok(bytes) => format!(" · на 1:30: ок, {} {} КБ", container_of(&bytes), bytes.len() >> 10),
+                Err(e) => format!(" · на 1:30: {e}"),
+            };
+        }
+        text
+    }
+
+    async fn media_bytes(&self, player: &Player, url: &str) -> Result<Vec<u8>, String> {
+        let answer = self
+            .media
+            .get(url)
+            .header(reqwest::header::USER_AGENT, player.agent)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if !answer.status().is_success() {
+            return Err(format!("HTTP {}", answer.status()));
+        }
+        let head = answer_head(&answer);
+        answer
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("{} ({head})", e.without_url()))
     }
 
     async fn read_audio(&self, player: &Player, stream: &Stream) -> String {
@@ -1309,11 +1569,18 @@ impl YouTube {
             if status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(format!("HTTP {status}"));
             }
-            answer
-                .bytes()
-                .await
-                .map(|b| b.len() as u64)
-                .map_err(|e| e.without_url().to_string())
+            let head = answer_head(&answer);
+            let mut answer = answer;
+            let mut got = 0u64;
+            loop {
+                match answer.chunk().await {
+                    Ok(Some(bytes)) => got += bytes.len() as u64,
+                    Ok(None) => return Ok(got),
+                    Err(e) => {
+                        return Err(format!("{} (пришло {} КБ; {head})", e.without_url(), got >> 10));
+                    }
+                }
+            }
         };
         let throttled =
             reqwest::Url::parse(&stream.url).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "n"));
@@ -1477,6 +1744,55 @@ mod tests {
         assert_eq!(formats_of(&data), "18 video/mp4, 251 audio/webm, HLS");
         assert_eq!(formats_of(&json!({})), "ничего");
         assert!(aac_stream(&json!({"playabilityStatus": {"status": "OK"}, "streamingData": data["streamingData"]})).is_err());
+    }
+
+    #[test]
+    fn hls_playlists_are_read_for_the_check() {
+        let master = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+            #EXT-X-MEDIA:URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/playlist/index.m3u8\",TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"Default\",DEFAULT=YES\n\
+            #EXT-X-MEDIA:URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"High\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=290000,CODECS=\"avc1.4d400c,mp4a.40.5\",RESOLUTION=256x144,AUDIO=\"233\"\n\
+            https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/229/playlist/index.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"234\"\n\
+            https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/232/playlist/index.m3u8\n";
+        let found = hls_master(master);
+        assert_eq!(found.variants.len(), 2);
+        assert_eq!(found.variants[0].bandwidth, 290_000);
+        assert_eq!(found.variants[1].codecs, "avc1.4d401f,mp4a.40.2");
+        assert_eq!(found.audio.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Default", "High"]);
+        let (what, uri) = found.audio_playlist().unwrap();
+        assert_eq!(what, "аудиодорожка «High»");
+        assert!(uri.contains("/itag/234/"));
+        // Without audio tracks: the smallest variant.
+        let only = hls_master("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"a\"\nb.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS=\"c\"\nd.m3u8\n");
+        assert_eq!(only.audio_playlist(), Some(("вариант 300 кбит/с".to_owned(), "d.m3u8".to_owned())));
+        assert_eq!(codecs_list(only.variants.iter().map(|v| v.codecs.as_str())), " (a; c)");
+        assert_eq!(codecs_list(std::iter::empty()), "");
+        // A media playlist given as the master.
+        assert_eq!(hls_master("#EXTM3U\n#EXTINF:5.0,\ns1.ts\n#EXTINF:5.0,\ns2.ts\n").segments, 2);
+        let media = hls_media("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.005,\nsq/0\n#EXTINF:4.995,\nsq/1\n#EXT-X-ENDLIST\n");
+        assert_eq!(media.init.as_deref(), Some("init.mp4"));
+        assert_eq!(media.segments, [(5.005, "sq/0".to_owned()), (4.995, "sq/1".to_owned())]);
+        assert_eq!(hls_attr("#EXT-X-MEDIA:TYPE=AUDIO,NAME=\"a,b\",URI=\"u\"", "URI"), Some("u"));
+        assert_eq!(hls_attr("#EXT-X-MEDIA:TYPE=AUDIO,NAME=\"a,b\"", "NAME"), Some("a,b"));
+        assert_eq!(hls_attr("#EXT-X-MEDIA:TYPE=AUDIO", "URI"), None);
+        let base = "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8";
+        assert_eq!(join_url(base, "sq/1").as_deref(), Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/sq/1"));
+        assert_eq!(join_url(base, "https://rr1---sn-x.googlevideo.com/videoplayback/x").as_deref(), Some("https://rr1---sn-x.googlevideo.com/videoplayback/x"));
+        assert_eq!(join_url(base, "https://example.com/x"), None);
+        assert_eq!(join_url(base, "http://rr1.googlevideo.com/x"), None);
+    }
+
+    #[test]
+    fn segments_are_told_by_their_first_bytes() {
+        let mut ts = vec![0u8; 376];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        assert_eq!(container_of(&ts), "MPEG-TS");
+        assert_eq!(container_of(b"\0\0\0\x18ftypdash"), "fMP4");
+        assert_eq!(container_of(b"\0\0\0\x18styp"), "fMP4");
+        assert_eq!(container_of(b"ID3\x04\0\0"), "AAC/ID3");
+        assert_eq!(container_of(b"<html>"), "неизвестно (3c 68 74 6d 6c 3e)");
     }
 
     #[test]
