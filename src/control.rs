@@ -354,7 +354,11 @@ async fn handle(
             send(sender, Intent::YouTubePlaylist(argument.to_owned()))
         }
         "YTOPENPL" => Err("ytopenpl takes a playlist id".into()),
-        "YTCHECK" => Ok(context.client.youtube.check().await),
+        "YTCHECK" if argument.trim().is_empty() => Ok(context.client.youtube.check().await),
+        "YTCHECK" => match crate::youtube::video_of(argument) {
+            Some(video) => Ok(context.client.youtube.check_video(&video).await),
+            None => Err("ytcheck takes a YouTube link or video id".into()),
+        },
         "YTLOGIN" => context
             .client
             .youtube
