@@ -424,10 +424,18 @@ impl MediaSource for ChannelSource {
 }
 
 /// Asks for a fresh link to a file whose link the media server stopped taking (YouTube's,
-/// a minute or so into a video): the new link and the file's length.
+/// a minute or so into a video).
 pub type Relink = Arc<dyn Fn() -> Relinked + Send + Sync>;
-pub type Relinked =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, u64), String>> + Send>>;
+pub type Relinked = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Fresh, String>> + Send>>;
+
+/// A fresh link: the file's length (0: unknown), the User-Agent its server wants (that of the
+/// player that gave the link; the client's own if none) and that player's name, for the log.
+pub struct Fresh {
+    pub url: String,
+    pub length: u64,
+    pub agent: Option<&'static str>,
+    pub via: &'static str,
+}
 
 fn spawn_fetch(
     http: reqwest::Client,
@@ -587,6 +595,7 @@ async fn fetch_ranged(
 ) -> Result<(), String> {
     let (mut at, mut retries, mut size) = (0u64, 0u32, NEXT_RANGE);
     let mut url = url.to_owned();
+    let mut agent: Option<&'static str> = None;
     // New links in a row that brought nothing.
     let mut idle_links = 0u32;
     let refused = || "audio download: HTTP 403 Forbidden".to_owned();
@@ -596,7 +605,7 @@ async fn fetch_ranged(
         }
         let wanted = if at == 0 { FIRST_RANGE.min(size) } else { size };
         let end = if length > 0 { (at + wanted).min(length) } else { at + wanted } - 1;
-        let (sent, result) = fetch_range(http, &url, at, end, sender).await;
+        let (sent, result) = fetch_range(http, &url, agent, at, end, sender).await;
         at += sent;
         if sent > 0 {
             idle_links = 0;
@@ -614,18 +623,20 @@ async fn fetch_ranged(
                     return Err(refused());
                 };
                 idle_links += 1;
-                let (fresh, fresh_length) = relink()
+                let fresh = relink()
                     .await
                     .map_err(|e| format!("{}; a new link: {e}", refused()))?;
                 // Another file (another length) would garble what was read so far.
-                if length > 0 && fresh_length != length {
+                if length > 0 && fresh.length != length {
                     return Err(format!("{}; the new link is another file", refused()));
                 }
                 eprintln!(
-                    "player: stream: the link was refused at {} KB, going on with a new one",
-                    at >> 10
+                    "player: stream: the link was refused at {} KB, going on with a new one ({})",
+                    at >> 10,
+                    fresh.via
                 );
-                url = fresh;
+                url = fresh.url;
+                agent = fresh.agent;
                 size = NEXT_RANGE;
             }
             Err(RangeError::Failed { retry: true, .. }) if retries < RANGE_RETRIES => retries += 1,
@@ -657,14 +668,18 @@ enum RangeError {
 async fn fetch_range(
     http: &reqwest::Client,
     url: &str,
+    agent: Option<&str>,
     start: u64,
     end: u64,
     sender: &mpsc::Sender<io::Result<Bytes>>,
 ) -> (u64, Result<Got, RangeError>) {
     let fail = |message: String, retry: bool| Err(RangeError::Failed { message, retry });
-    let request = http
+    let mut request = http
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+    if let Some(agent) = agent {
+        request = request.header(reqwest::header::USER_AGENT, agent);
+    }
     let mut response = match tokio::time::timeout(STALL, request.send()).await {
         Err(_) => return (0, fail("audio download: no answer from the server".into(), true)),
         Ok(Err(e)) => return (0, fail(format!("audio download: {}", e.without_url()), true)),
@@ -1781,8 +1796,11 @@ mod ranged_tests {
                         seen.push((a, b));
                         seen.len()
                     };
+                    // Past `worn`, the first link is refused; so is any other, unless it comes with
+                    // the User-Agent of the player that gave it.
                     let first_link = line.lines().next().is_some_and(|l| l.contains("id=1 "));
-                    if b - a + 1 > largest || (first_link && a >= worn) {
+                    let its_agent = line.contains("user-agent: another player");
+                    if b - a + 1 > largest || (a >= worn && (first_link || !its_agent)) {
                         let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
@@ -1863,7 +1881,7 @@ mod ranged_tests {
             let (fresh, counted) = (fresh.clone(), counted.clone());
             Box::pin(async move {
                 *counted.lock().unwrap() += 1;
-                Ok((fresh, length))
+                Ok(Fresh { url: fresh, length, agent: Some("another player"), via: "test" })
             })
         });
         assert_eq!(
@@ -1886,8 +1904,9 @@ mod ranged_tests {
             download(&url, length).await.unwrap_err(),
             "audio download: HTTP 403 Forbidden"
         );
-        let other: Relink =
-            Arc::new(move || Box::pin(async move { Ok(("http://x/".to_owned(), 5)) }));
+        let other: Relink = Arc::new(move || {
+            Box::pin(async move { Ok(Fresh { url: "http://x/".to_owned(), length: 5, agent: None, via: "test" }) })
+        });
         let e = download_relinked(&url, length, Some(other))
             .await
             .unwrap_err();
@@ -1897,7 +1916,7 @@ mod ranged_tests {
         let same = worn.clone();
         let useless: Relink = Arc::new(move || {
             let same = same.clone();
-            Box::pin(async move { Ok((same, length)) })
+            Box::pin(async move { Ok(Fresh { url: same, length, agent: None, via: "test" }) })
         });
         assert_eq!(
             download_relinked(&worn, length, Some(useless))
