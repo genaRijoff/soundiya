@@ -680,15 +680,16 @@ impl Client {
     }
 
     /// For a YouTube video, how to get a fresh link to its audio when the media server stops
-    /// taking the one being read (see `player::Relink`).
+    /// taking the one being read (see `player::Relink`): from each of YouTube's players in turn.
     pub fn relink(&self, track: &Track) -> Option<crate::player::Relink> {
         let video = track.youtube.clone()?;
         let youtube = self.youtube.clone();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         Some(std::sync::Arc::new(move || {
-            let (youtube, video) = (youtube.clone(), video.clone());
+            let (youtube, video, asked) = (youtube.clone(), video.clone(), asked.clone());
             Box::pin(async move {
-                let stream = youtube.stream(&video).await?;
-                Ok((stream.url, stream.ranged.unwrap_or(0)))
+                let turn = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                youtube.fresh_stream(&video, turn).await
             })
         }))
     }
