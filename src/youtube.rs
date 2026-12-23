@@ -8,11 +8,15 @@
 //! Android VR player (1.65.10) used before has its audio refused (HTTP 403) since August 2026,
 //! after the first minute or so.
 use crate::soundcloud::{Codec, Stream, Track};
+use crate::watch::{Tell, Watch};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -91,6 +95,19 @@ struct Saved {
     refresh: String,
     #[serde(default)]
     name: String,
+    /// What plays here goes to the account's watch history (`ytwatch on`); a new sign-in
+    /// starts without it.
+    #[serde(default)]
+    history: bool,
+}
+
+/// A playback YouTube was told of, and where to tell how far it went.
+struct Watching {
+    video: String,
+    /// The playback's id, the same in all its reports.
+    playback: String,
+    url: String,
+    heard_ms: u64,
 }
 
 #[derive(Default)]
@@ -112,6 +129,12 @@ pub struct YouTube {
     login: Mutex<Login>,
     /// Videos listed lately, by id.
     listed: Mutex<HashMap<String, Track>>,
+    /// Videos made for children, as played lately: Apple Vision has not got them.
+    children: Mutex<HashSet<String>>,
+    /// The playback the account's watch history was told of last.
+    watching: tokio::sync::Mutex<Option<Watching>>,
+    /// The history was looked into after the first report.
+    history_checked: AtomicBool,
 }
 
 /// A playlist of the signed-in account, as the panel lists it.
@@ -587,6 +610,47 @@ struct Asker<'a> {
     app: bool,
 }
 
+/// The address of a report on a playback, from the one YouTube gave (`playbackTracking`): of
+/// its start, or (`heard`) of the seconds heard, from and to. The report carries the sign-in,
+/// so any other server's address is refused.
+fn report_url(
+    base: &str,
+    playback: &str,
+    position_ms: u64,
+    heard: Option<(u64, u64)>,
+) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base).map_err(|_| "a bad report address".to_owned())?;
+    if url.scheme() != "https" || !url.host_str().is_some_and(|h| h.ends_with(".youtube.com")) {
+        return Err("a report address that is not YouTube's".into());
+    }
+    let seconds = |ms: u64| format!("{}.{:03}", ms / 1000, ms % 1000);
+    let mut ours = vec![
+        ("ver", "2".to_owned()),
+        ("cpn", playback.to_owned()),
+        ("cmt", seconds(position_ms)),
+        ("el", "detailpage".to_owned()),
+    ];
+    if let Some((from, to)) = heard {
+        ours.extend([("st", seconds(from)), ("et", seconds(to))]);
+    }
+    let given: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| !ours.iter().any(|(own, _)| key == own))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut().clear().extend_pairs(given).extend_pairs(ours);
+    Ok(url)
+}
+
+/// The TV player answers only with the "signature timestamp" of a recent web player: the day
+/// it was built on, counted from 1970. One up to two months old does (December 2026).
+fn signature_day() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_secs() / 86_400).saturating_sub(7)
+}
+
 /// The token of a playlist page's next page.
 fn continuation(page: &Value) -> Option<String> {
     fn walk(value: &Value, depth: usize) -> Option<String> {
@@ -962,6 +1026,9 @@ impl YouTube {
             access: tokio::sync::Mutex::default(),
             login: Mutex::default(),
             listed: Mutex::default(),
+            children: Mutex::default(),
+            watching: tokio::sync::Mutex::default(),
+            history_checked: AtomicBool::new(false),
         })
     }
 
@@ -1113,7 +1180,130 @@ impl YouTube {
 
     /// The audio of `video`: AAC in fragmented MP4, fetched in byte ranges.
     pub async fn stream(&self, video: &str) -> Result<Stream, String> {
-        first_audio(PLAY, |player| self.player(player, video)).await.map(|(stream, _)| stream)
+        let (stream, player) = first_audio(PLAY, |player| self.player(player, video)).await?;
+        if player.name != VISION.name {
+            let mut children = self.children.lock().unwrap();
+            if children.len() >= REMEMBERED {
+                children.clear();
+            }
+            children.insert(video.to_owned());
+        }
+        Ok(stream)
+    }
+
+    // ---- the account's watch history ----
+
+    pub fn watch_on(&self) -> bool {
+        self.saved.lock().unwrap().as_ref().is_some_and(|s| s.history)
+    }
+
+    /// Turns the reports to the watch history on or off; kept with the sign-in.
+    pub fn set_watch(&self, on: bool) -> Result<(), String> {
+        let mut saved = self.saved.lock().unwrap();
+        let current = saved
+            .as_mut()
+            .ok_or("not signed in to YouTube (the bot's /admin -> YouTube)")?;
+        let changed = Saved {
+            refresh: current.refresh.clone(),
+            name: current.name.clone(),
+            history: on,
+        };
+        self.save(&changed)?;
+        *current = changed;
+        eprintln!("youtube: the watch history is {}", if on { "on" } else { "off" });
+        Ok(())
+    }
+
+    /// Tells YouTube, as the account's TV, what was heard here. Never in the way of the music:
+    /// a report that does not go is a line in the log.
+    pub async fn tell(&self, tell: Tell) {
+        if !self.watch_on() {
+            return;
+        }
+        let told = match tell {
+            Tell::Begun(watch) => self.tell_begun(&watch).await,
+            Tell::Over(watch) => self.tell_over(&watch).await,
+        };
+        if let Err(e) = told {
+            eprintln!("youtube: the watch history: {e}");
+        }
+    }
+
+    async fn tell_begun(&self, watch: &Watch) -> Result<(), String> {
+        let mut watching = self.watching.lock().await;
+        *watching = None;
+        if self.children.lock().unwrap().contains(&watch.video) {
+            eprintln!("youtube: made for children, not told to the watch history");
+            return Ok(());
+        }
+        let access = self.bearer().await?;
+        let body = json!({
+            "videoId": watch.video, "contentCheckOk": true, "racyCheckOk": true,
+            "playbackContext": {"contentPlaybackContext": {"signatureTimestamp": signature_day()}},
+        });
+        let page = self.signed("player", &access, body).await?;
+        let address = |key: &str| {
+            page["playbackTracking"][key]["baseUrl"].as_str().ok_or_else(|| {
+                let status = page["playabilityStatus"]["status"].as_str().unwrap_or("no status");
+                format!("YouTube gave no address for reports ({status})")
+            })
+        };
+        let playback: String = uuid::Uuid::new_v4().simple().to_string().chars().take(16).collect();
+        let begun = report_url(address("videostatsPlaybackUrl")?, &playback, 0, None)?;
+        let url = address("videostatsWatchtimeUrl")?.to_owned();
+        self.report(&access, begun).await?;
+        let from = watch.position_ms.saturating_sub(watch.heard_ms);
+        let heard = Some((from, watch.position_ms));
+        self.report(&access, report_url(&url, &playback, watch.position_ms, heard)?).await?;
+        eprintln!("youtube: told the watch history of {}", watch.video);
+        *watching = Some(Watching {
+            video: watch.video.clone(),
+            playback,
+            url,
+            heard_ms: watch.heard_ms,
+        });
+        drop(watching);
+        // The first one is looked for in the history: does it really get there?
+        if !self.history_checked.swap(true, Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let there = self.history(MAX_FEED).await?;
+            let found = there.iter().any(|t| t.youtube.as_deref() == Some(&watch.video));
+            eprintln!(
+                "youtube: the watch history {} {}",
+                if found { "has" } else { "has not got" },
+                watch.video
+            );
+        }
+        Ok(())
+    }
+
+    async fn tell_over(&self, watch: &Watch) -> Result<(), String> {
+        let Some(begun) = self.watching.lock().await.take_if(|w| w.video == watch.video) else {
+            return Ok(());
+        };
+        let more = watch.heard_ms.saturating_sub(begun.heard_ms);
+        if more == 0 {
+            return Ok(());
+        }
+        let heard = Some((watch.position_ms.saturating_sub(more), watch.position_ms));
+        let url = report_url(&begun.url, &begun.playback, watch.position_ms, heard)?;
+        let access = self.bearer().await?;
+        self.report(&access, url).await
+    }
+
+    async fn report(&self, access: &str, url: reqwest::Url) -> Result<(), String> {
+        let answer = self
+            .api
+            .get(url)
+            .header(reqwest::header::USER_AGENT, TV_AGENT)
+            .bearer_auth(access)
+            .send()
+            .await
+            .map_err(|e| format!("a report did not go: {}", e.without_url()))?;
+        match answer.status() {
+            status if status.is_success() => Ok(()),
+            status => Err(format!("a report got HTTP {status}")),
+        }
     }
 
     /// A new link to `video`'s audio after one was refused: from the `turn`th of `RELINK`'s
@@ -1268,6 +1458,7 @@ impl YouTube {
             let saved = Saved {
                 refresh: refresh.to_owned(),
                 name,
+                history: false,
             };
             self.save(&saved)?;
             eprintln!("youtube: signed in");
@@ -1309,7 +1500,7 @@ impl YouTube {
         eprintln!("youtube: signed out");
     }
 
-    /// `{"signed_in", "name", "code", "url", "expires_in", "error"}` for the bot.
+    /// `{"signed_in", "name", "code", "url", "expires_in", "error", "history"}` for the bot.
     pub fn status(&self) -> Value {
         let (signed_in, name) = self
             .saved
@@ -1328,6 +1519,7 @@ impl YouTube {
             "url": login.url,
             "expires_in": left,
             "error": login.error,
+            "history": self.watch_on(),
         })
     }
 
@@ -2278,6 +2470,25 @@ mod tests {
         assert!(channels(&json!({"responseContext": {}})).is_empty());
     }
 
+    /// An address as the TV's player gives it (December 2026).
+    #[test]
+    fn a_report_goes_only_to_youtube_with_the_seconds_heard() {
+        let base = "https://s.youtube.com/api/stats/watchtime?cl=1&docid=aaaaaaaaaaa&ei=e%2Bi&el=leanback&len=214&ns=yt";
+        let url = report_url(base, "0123456789abcdef", 95_250, Some((60_000, 95_250))).unwrap();
+        assert_eq!(url.host_str(), Some("s.youtube.com"));
+        assert_eq!(
+            url.query(),
+            Some("cl=1&docid=aaaaaaaaaaa&ei=e%2Bi&len=214&ns=yt&ver=2&cpn=0123456789abcdef&cmt=95.250&el=detailpage&st=60.000&et=95.250")
+        );
+        let begun = report_url(base, "0123456789abcdef", 0, None).unwrap();
+        assert!(begun.query().unwrap().ends_with("cmt=0.000&el=detailpage"));
+        for other in ["https://s.youtube.com.example.com/a", "https://notyoutube.com/a", "http://s.youtube.com/a", "stats"] {
+            assert!(report_url(other, "0123456789abcdef", 0, None).is_err(), "{other}");
+        }
+        // 2026-12-01 and on: a day of the web player, not seconds.
+        assert!((20_780..40_000).contains(&signature_day()));
+    }
+
     #[test]
     fn titles_come_on_one_line() {
         let track = Track::from_youtube("aaaaaaaaaaa".into(), "Шадэ, Мот\nХИТЫ 2026  #хиты".into(), " A\tB ".into(), 1, String::new());
@@ -2399,6 +2610,7 @@ mod tests {
             .save(&Saved {
                 refresh: "r".into(),
                 name: "Олег".into(),
+                history: false,
             })
             .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -2410,6 +2622,12 @@ mod tests {
         let again = YouTube::new(dir.clone()).unwrap();
         assert_eq!(again.status()["signed_in"], true);
         assert_eq!(again.status()["name"], "Олег");
+        // The watch history is off until asked for, and is kept with the sign-in.
+        assert_eq!(again.status()["history"], false);
+        assert!(youtube.set_watch(true).is_err(), "not signed in");
+        again.set_watch(true).unwrap();
+        let later = YouTube::new(dir.clone()).unwrap().status();
+        assert_eq!((&later["history"], &later["name"]), (&json!(true), &json!("Олег")));
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
