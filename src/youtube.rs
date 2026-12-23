@@ -534,6 +534,59 @@ fn shape(page: &Value) -> String {
     )
 }
 
+/// What YouTube itself writes on a page in place of videos ("your watch history is off",
+/// "sign in"): the title and the text of its notice.
+fn notice(page: &Value) -> Option<String> {
+    let block = [
+        "feedNudgeRenderer",
+        "genericPromoRenderer",
+        "messageRenderer",
+        "emptyStateRenderer",
+        "alertRenderer",
+    ]
+    .iter()
+    .find_map(|name| find(page, name, 0))?;
+    let texts: Vec<String> = ["title", "text", "subtitle", "subtext", "bodyText", "description"]
+        .iter()
+        .map(|key| label(&block[key]).split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let text: String = texts.join(". ").chars().take(240).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The channels of the signed-in Google account, as `account/accounts_list` gives them: the
+/// page id of each (`None` for the account's own channel) and whether it is the one in use.
+fn channels(list: &Value) -> Vec<(Option<String>, bool)> {
+    fn walk(value: &Value, out: &mut Vec<(Option<String>, bool)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("accountItem").filter(|i| i.is_object()) {
+                    let page = find(item, "pageIdToken", 0)
+                        .and_then(|t| t["pageId"].as_str())
+                        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+                    out.push((page.map(str::to_owned), item["isSelected"] == true));
+                    return;
+                }
+                map.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(list, &mut out);
+    out
+}
+
+/// How a signed-in page is asked for: for the account's own channel, or for another one of it
+/// by its page id; and whether with what the TV app says of itself (`tvAppInfo`).
+#[derive(Clone, Copy, Default)]
+struct Asker<'a> {
+    channel: Option<&'a str>,
+    app: bool,
+}
+
 /// The token of a playlist page's next page.
 fn continuation(page: &Value) -> Option<String> {
     fn walk(value: &Value, depth: usize) -> Option<String> {
@@ -1341,19 +1394,38 @@ impl YouTube {
 
     /// A signed-in InnerTube call (`browse`, `like/like`), as the TV app makes it.
     async fn signed(&self, path: &str, access: &str, body: Value) -> Result<Value, String> {
+        self.signed_as(Asker::default(), path, access, body).await
+    }
+
+    async fn signed_as(
+        &self,
+        asker: Asker<'_>,
+        path: &str,
+        access: &str,
+        body: Value,
+    ) -> Result<Value, String> {
         let mut body = body;
         body["context"] = json!({"client": {
             "clientName": "TVHTML5", "clientVersion": TV_BROWSE_VERSION, "hl": "ru",
             "platform": "TV", "deviceMake": "Samsung", "deviceModel": "SmartTV",
         }});
-        let response = self
+        if asker.app {
+            body["context"]["client"]["tvAppInfo"] =
+                json!({"appQuality": "TV_APP_QUALITY_FULL_ANIMATION", "zylonLeftNav": true});
+        }
+        let mut request = self
             .api
             .post(format!("{API}/{path}?prettyPrint=false"))
             .header(reqwest::header::USER_AGENT, TV_AGENT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("X-YouTube-Client-Name", "7")
             .header("X-YouTube-Client-Version", TV_BROWSE_VERSION)
-            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+            .header(reqwest::header::ORIGIN, "https://www.youtube.com");
+        if let Some(channel) = asker.channel {
+            body["context"]["user"] = json!({"onBehalfOfUser": channel});
+            request = request.header("X-Goog-PageId", channel);
+        }
+        let response = request
             .bearer_auth(access)
             .body(body.to_string())
             .send()
@@ -1386,9 +1458,11 @@ impl YouTube {
         let mut tracks = Vec::new();
         let mut body = json!({"browseId": browse_id});
         let mut opened_tab = false;
+        let mut says = None;
         for _ in 0..MAX_PAGES {
             let page = self.browse(&access, body).await?;
             playlist_results(&page, &mut tracks, limit);
+            says = says.or_else(|| notice(&page));
             // A page of tabs ("Все", then a tab per channel) with no videos of its own: the
             // videos are in its first tab, asked for on their own.
             if tracks.is_empty()
@@ -1407,7 +1481,10 @@ impl YouTube {
         if playable {
             tracks.retain(|t| t.duration_ms > 0);
         }
-        eprintln!("youtube: {} videos ({browse_id})", tracks.len());
+        match says.filter(|_| tracks.is_empty()) {
+            Some(text) => eprintln!("youtube: 0 videos ({browse_id}); YouTube says «{text}»"),
+            None => eprintln!("youtube: {} videos ({browse_id})", tracks.len()),
+        }
         self.remember(&tracks);
         Ok(tracks)
     }
@@ -1474,6 +1551,81 @@ impl YouTube {
             },
             Err(e) => format!("ошибка — {e}"),
         }
+    }
+
+    /// `soundiya ytcheck lists`: why the account's lists come out empty. For each list, how
+    /// many videos came, how its page is built and what YouTube writes on it; the same asked
+    /// as the TV app asks; and what the account's other channels have. No names or titles.
+    pub async fn check_lists(&self) -> String {
+        const LISTS: [(&str, &str); 4] = [
+            ("подписки", "FEsubscriptions"),
+            ("рекомендации", "FEwhat_to_watch"),
+            ("история", "FEhistory"),
+            ("лайки", "VLLL"),
+        ];
+        let access = match self.bearer().await {
+            Ok(access) => access,
+            Err(e) => return format!("вход: ошибка — {e}"),
+        };
+        let mut lines = Vec::new();
+        for (name, id) in LISTS {
+            let (count, page) = self.first_videos(Asker::default(), &access, id).await;
+            lines.push(match page {
+                Some(page) => format!(
+                    "{name}: {count}; {}{}",
+                    shape(&page),
+                    notice(&page).map_or(String::new(), |n| format!("; YouTube пишет: «{n}»"))
+                ),
+                None => format!("{name}: {count}"),
+            });
+        }
+        let mut askers = vec![("как приложение ТВ".to_owned(), Asker { channel: None, app: true })];
+        let list = json!({"accountReadMask": {
+            "returnOwner": true, "returnBrandAccounts": true, "returnPersonaAccounts": false,
+        }});
+        let found = match self.signed("account/accounts_list", &access, list).await {
+            Ok(list) => channels(&list),
+            Err(e) => {
+                lines.push(format!("каналы аккаунта: ошибка — {e}"));
+                Vec::new()
+            }
+        };
+        let used = found.iter().position(|(_, used)| *used);
+        lines.push(format!(
+            "каналов в аккаунте: {}; сейчас: {}",
+            found.len(),
+            used.map_or("не отмечен".to_owned(), |i| format!("канал {}", i + 1))
+        ));
+        askers.extend(found.iter().enumerate().take(6).filter_map(|(i, (page, _))| {
+            let channel = Some(page.as_deref()?);
+            Some((format!("канал {}", i + 1), Asker { channel, app: false }))
+        }));
+        for (who, asker) in askers {
+            let mut counts = Vec::new();
+            for (name, id) in LISTS {
+                counts.push(format!("{name} {}", self.first_videos(asker, &access, id).await.0));
+            }
+            lines.push(format!("{who}: {}", counts.join(", ")));
+        }
+        lines.join(" | ")
+    }
+
+    /// How many videos the first page of a list has (or why it did not come), and the page.
+    async fn first_videos(&self, asker: Asker<'_>, access: &str, id: &str) -> (String, Option<Value>) {
+        let mut body = json!({"browseId": id});
+        for opened_tab in [false, true] {
+            let page = match self.signed_as(asker, "browse", access, body).await {
+                Ok(page) => page,
+                Err(e) => return (format!("ошибка — {e}"), None),
+            };
+            let mut tracks = Vec::new();
+            playlist_results(&page, &mut tracks, MAX_FEED);
+            match first_tab(&page) {
+                Some(tab) if tracks.is_empty() && !opened_tab => body = tab,
+                _ => return (tracks.len().to_string(), Some(page)),
+            }
+        }
+        unreachable!("the second page is always the answer")
     }
 
     /// `soundiya ytcheck`: what each YouTube list gives on this speaker, one line each.
@@ -2100,6 +2252,30 @@ mod tests {
         assert!(!built.contains("Олег") && !built.contains("UCxyz") && !built.contains("Все"), "{built}");
         let tiles = json!({"items": [{"tileRenderer": {"contentType": "TILE_CONTENT_TYPE_VIDEO"}}, {"tileRenderer": {"contentType": "TILE_CONTENT_TYPE_CHANNEL"}}]});
         assert!(shape(&tiles).contains("плитки: CHANNEL 1, VIDEO 1"));
+    }
+
+    /// A page as YouTube gives it with nothing to show (December 2026), and the channels of an
+    /// account; the page id of a channel goes into a header, so only digits pass.
+    #[test]
+    fn an_empty_page_says_why_and_the_accounts_channels_are_counted() {
+        let page = json!({"contents": {"tvBrowseRenderer": {"content": {"tvSurfaceContentRenderer": {"content":
+            {"sectionListRenderer": {"contents": [{"feedNudgeRenderer": {
+                "title": {"runs": [{"text": "Настройте"}, {"text": " рекомендации"}]},
+                "subtitle": {"simpleText": "Включите\nисторию"},
+            }}]}}}}}}});
+        assert_eq!(notice(&page).as_deref(), Some("Настройте рекомендации. Включите историю"));
+        assert_eq!(notice(&json!({"contents": {"tileRenderer": {"title": {"simpleText": "Песня"}}}})), None);
+        let item = |tokens: Value, used: bool| json!({"accountItem": {
+            "accountName": {"simpleText": "Олег"}, "isSelected": used,
+            "serviceEndpoint": {"selectActiveIdentityEndpoint": {"supportedTokens": tokens}},
+        }});
+        let list = json!({"contents": [{"accountSectionListRenderer": {"contents": [{"accountItemSectionRenderer": {"contents": [
+            item(json!([{"accountStateToken": {"hasChannel": true}}]), true),
+            item(json!([{"pageIdToken": {"pageId": "100200300"}}]), false),
+            item(json!([{"pageIdToken": {"pageId": "100\r\nX: 1"}}]), false),
+        ]}}]}}]});
+        assert_eq!(channels(&list), [(None, true), (Some("100200300".to_owned()), false), (None, false)]);
+        assert!(channels(&json!({"responseContext": {}})).is_empty());
     }
 
     #[test]
