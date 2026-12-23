@@ -449,7 +449,7 @@ fn spawn_fetch(
     tokio::spawn(async move {
         let result = match stream.ranged {
             Some(length) => {
-                fetch_ranged(&http, &stream.url, length, &sender, relink.as_ref()).await
+                fetch_ranged(&http, &stream.url, stream.agent, length, &sender, relink.as_ref()).await
             }
             None if stream.hls => fetch_hls(&http, &stream.url, &sender).await,
             None => fetch(&http, &stream.url, &sender).await,
@@ -589,13 +589,13 @@ const MAX_IDLE_LINKS: u32 = 2;
 async fn fetch_ranged(
     http: &reqwest::Client,
     url: &str,
+    mut agent: Option<&'static str>,
     length: u64,
     sender: &mpsc::Sender<io::Result<Bytes>>,
     relink: Option<&Relink>,
 ) -> Result<(), String> {
     let (mut at, mut retries, mut size) = (0u64, 0u32, NEXT_RANGE);
     let mut url = url.to_owned();
-    let mut agent: Option<&'static str> = None;
     // New links in a row that brought nothing.
     let mut idle_links = 0u32;
     let refused = || "audio download: HTTP 403 Forbidden".to_owned();
@@ -1829,11 +1829,19 @@ mod ranged_tests {
         length: u64,
         relink: Option<Relink>,
     ) -> Result<Vec<u8>, String> {
+        download_as(None, url, length, relink).await
+    }
+    async fn download_as(
+        agent: Option<&'static str>,
+        url: &str,
+        length: u64,
+        relink: Option<Relink>,
+    ) -> Result<Vec<u8>, String> {
         let (sender, mut receiver) = mpsc::channel(1024);
         let http = reqwest::Client::new();
         let url = url.to_owned();
         let task = tokio::spawn(async move {
-            fetch_ranged(&http, &url, length, &sender, relink.as_ref()).await
+            fetch_ranged(&http, &url, agent, length, &sender, relink.as_ref()).await
         });
         let mut got = Vec::new();
         while let Some(bytes) = receiver.recv().await {
@@ -1926,6 +1934,17 @@ mod ranged_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_link_is_read_as_the_player_that_gave_it_from_the_first_byte() {
+        let data: Vec<u8> = (0..(1 << 20) + 99).map(|i: u32| (i % 249) as u8).collect();
+        let length = data.len() as u64;
+        // This link is refused from the start to anyone but its own player.
+        let (url, _) = server_worn(data.clone(), false, u64::MAX, 0).await;
+        let url = url.replace("id=1", "id=2");
+        assert_eq!(download_as(Some("another player"), &url, length, None).await.unwrap(), data);
+        assert!(download(&url, length).await.is_err());
+    }
+
     /// The whole way YouTube audio goes: ranges of a DASH-style AAC file (ftyp, moov, sidx,
     /// moof/mdat…, as itag 140), through the fMP4 reader into the AAC decoder.
     #[tokio::test]
@@ -1952,6 +1971,7 @@ mod ranged_tests {
             hls: false,
             codec: Codec::Aac,
             ranged: Some(data.len() as u64),
+            agent: None,
         };
         let (rate, frames) = probe(reqwest::Client::new(), stream).await.unwrap();
         assert_eq!(rate, 44_100);
