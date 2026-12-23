@@ -355,6 +355,7 @@ async fn handle(
         }
         "YTOPENPL" => Err("ytopenpl takes a playlist id".into()),
         "YTCHECK" if argument.trim().is_empty() => Ok(context.client.youtube.check().await),
+        "YTCHECK" if argument.trim() == "lists" => Ok(context.client.youtube.check_lists().await),
         "YTCHECK" => match crate::youtube::video_of(argument) {
             Some(video) => Ok(context.client.youtube.check_video(&video).await),
             None => Err("ytcheck takes a YouTube link or video id".into()),
