@@ -367,6 +367,16 @@ async fn handle(
             .await
             .map(|status| status.to_string()),
         "YTAUTH" => Ok(context.client.youtube.status().to_string()),
+        "YTWATCH" => {
+            let youtube = &context.client.youtube;
+            match argument.trim() {
+                "on" => youtube.set_watch(true)?,
+                "off" => youtube.set_watch(false)?,
+                "" => {}
+                _ => return Err("ytwatch takes on or off".into()),
+            }
+            Ok(format!("ytwatch {}", if youtube.watch_on() { "on" } else { "off" }))
+        }
         "YTLOGOUT" => {
             context.client.youtube.logout().await;
             Ok("ytlogout".into())
