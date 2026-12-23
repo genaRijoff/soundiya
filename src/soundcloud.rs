@@ -110,6 +110,8 @@ pub struct Stream {
     /// One file fetched in byte ranges, of this length (0: unknown): YouTube's media servers
     /// cut a plain download of a whole file short.
     pub ranged: Option<u64>,
+    /// The User-Agent the link's server wants; the client's own if none.
+    pub agent: Option<&'static str>,
 }
 
 /// One of the signed-in user's playlists or albums (`PLAYLISTS`).
@@ -725,6 +727,7 @@ impl Client {
                             hls: choice.protocol == "hls",
                             codec,
                             ranged: None,
+                            agent: None,
                         });
                     }
                 }
