@@ -41,7 +41,8 @@ const VISION: Player = Player {
     agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
     device: ["Apple", "RealityDevice17,1", "visionOS", "26.5.23O471"],
 };
-/// YouTube Create for iPhone (yt-dlp's `ios_producer`): only tried by `ytcheck`, to compare.
+/// YouTube Create for iPhone (yt-dlp's `ios_producer`): has the videos made for children, which
+/// Apple Vision answers with "UNPLAYABLE", and takes over a link refused midway.
 const PRODUCER: Player = Player {
     name: "IOS_PRODUCER",
     number: "92",
@@ -50,6 +51,8 @@ const PRODUCER: Player = Player {
     device: ["Apple", "iPhone16,2", "iPhone", "18.3.2.22D82"],
 };
 const VISION_AGENT: &str = VISION.agent;
+/// The players a video's audio is asked from, in turn, until one has it.
+const PLAY: [&Player; 2] = [&VISION, &PRODUCER];
 /// The players a refused link is asked for again, in turn. In December 2026 the media servers
 /// began to refuse Apple Vision's links past their first megabyte, a new one at the same place
 /// too: YouTube Create goes first, then Apple Vision again.
@@ -560,6 +563,23 @@ fn continuation(page: &Value) -> Option<String> {
     walk(page, 0)
 }
 
+/// How far an audio format is from the video's own sound. A dubbed video has a track for each
+/// language, the dubs first; YouTube marks the one to play. A levelled copy ("stable volume")
+/// goes after the plain one: YouTube Create has only that, and a link of its must be to the
+/// same file.
+fn other_audio(format: &Value) -> (u8, bool) {
+    let track = &format["audioTrack"];
+    let is = |key: &str| track[key].as_bool() == Some(true);
+    let language = if !track.is_object() || is("audioIsDefault") {
+        0
+    } else if is("isAutoDubbed") {
+        2
+    } else {
+        1
+    };
+    (language, format["isDrc"].as_bool() == Some(true))
+}
+
 /// The AAC track of a player answer: a direct link to YouTube's media servers and its length.
 fn aac_stream(data: &Value) -> Result<Stream, String> {
     let status = data["playabilityStatus"]["status"].as_str().unwrap_or("");
@@ -573,12 +593,13 @@ fn aac_stream(data: &Value) -> Result<Stream, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|f| {
+        .filter(|f| {
             f["itag"].as_u64() == Some(AAC_ITAG)
                 && f["mimeType"]
                     .as_str()
                     .is_some_and(|m| m.starts_with("audio/mp4"))
         })
+        .min_by_key(|f| other_audio(f))
         .ok_or("YouTube gave no AAC audio for this video")?;
     let url = format["url"]
         .as_str()
@@ -593,7 +614,32 @@ fn aac_stream(data: &Value) -> Result<Stream, String> {
         hls: false,
         codec: Codec::Aac,
         ranged: Some(length.unwrap_or(0)),
+        agent: None,
     })
+}
+
+/// The audio from the first of `players` that gives it, each asked with `ask` in turn, and that
+/// player; when none does, what each of them said.
+async fn first_audio<R>(
+    players: impl IntoIterator<Item = &'static Player>,
+    ask: impl Fn(&'static Player) -> R,
+) -> Result<(Stream, &'static Player), String>
+where
+    R: Future<Output = Result<Value, String>>,
+{
+    let mut said: Vec<String> = Vec::new();
+    for player in players {
+        match ask(player).await.and_then(|data| aac_stream(&data)) {
+            Ok(stream) => {
+                if !said.is_empty() {
+                    eprintln!("youtube: {}; the audio is from {}", said.join("; "), player.name);
+                }
+                return Ok((Stream { agent: Some(player.agent), ..stream }, player));
+            }
+            Err(e) => said.push(format!("{}: {e}", player.name)),
+        }
+    }
+    Err(said.join("; "))
 }
 
 /// The headers of a media answer that tell what it is, for `ytcheck`.
@@ -1014,18 +1060,15 @@ impl YouTube {
 
     /// The audio of `video`: AAC in fragmented MP4, fetched in byte ranges.
     pub async fn stream(&self, video: &str) -> Result<Stream, String> {
-        aac_stream(&self.player(&VISION, video).await?)
+        first_audio(PLAY, |player| self.player(player, video)).await.map(|(stream, _)| stream)
     }
 
-    /// A new link to `video`'s audio after one was refused: the `turn`th of `RELINK`'s players
-    /// (in a circle), with its User-Agent, which its media server checks.
+    /// A new link to `video`'s audio after one was refused: from the `turn`th of `RELINK`'s
+    /// players (in a circle) or, when that one has none, the next; with its User-Agent, which
+    /// its media server checks.
     pub async fn fresh_stream(&self, video: &str, turn: usize) -> Result<crate::player::Fresh, String> {
-        let player = RELINK[turn % RELINK.len()];
-        let stream = self
-            .player(player, video)
-            .await
-            .and_then(|data| aac_stream(&data))
-            .map_err(|e| format!("{}: {e}", player.name))?;
+        let players = RELINK.into_iter().cycle().skip(turn % RELINK.len()).take(RELINK.len());
+        let (stream, player) = first_audio(players, |player| self.player(player, video)).await?;
         Ok(crate::player::Fresh {
             url: stream.url,
             length: stream.ranged.unwrap_or(0),
@@ -1800,6 +1843,37 @@ mod tests {
         assert_eq!(RELINK.map(|p| p.name), ["IOS_PRODUCER", "VISIONOS"]);
     }
 
+    /// As YouTube answers (December 2026): Apple Vision has no videos made for children, YouTube
+    /// Create at times wants a sign-in.
+    #[tokio::test]
+    async fn a_video_one_player_has_not_is_asked_from_the_next() {
+        let has = || {
+            json!({"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": [
+                {"itag": 140, "mimeType": "audio/mp4", "url": "https://r1.googlevideo.com/a", "contentLength": "9"}]}})
+        };
+        let no = |status: &str| json!({"playabilityStatus": {"status": status, "reason": "Нет"}});
+        let asked = Mutex::new(Vec::new());
+        let ask = |vision: Value, create: Value| {
+            let asked = &asked;
+            move |player: &'static Player| {
+                asked.lock().unwrap().push(player.name);
+                let answer = if player.name == "VISIONOS" { vision.clone() } else { create.clone() };
+                async move { Ok(answer) }
+            }
+        };
+        // An ordinary video: one request, as before.
+        let (stream, player) = first_audio(PLAY, ask(has(), has())).await.unwrap();
+        assert_eq!((player.name, stream.agent), ("VISIONOS", Some(VISION.agent)));
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["VISIONOS"]);
+        // One made for children: from YouTube Create, read with its User-Agent.
+        let (stream, player) = first_audio(PLAY, ask(no("UNPLAYABLE"), has())).await.unwrap();
+        assert_eq!((player.name, stream.agent), ("IOS_PRODUCER", Some(PRODUCER.agent)));
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["VISIONOS", "IOS_PRODUCER"]);
+        // None has it: what both said.
+        let said = first_audio(PLAY, ask(no("UNPLAYABLE"), no("LOGIN_REQUIRED"))).await.err().unwrap();
+        assert_eq!(said, "VISIONOS: YouTube: UNPLAYABLE Нет; IOS_PRODUCER: YouTube: LOGIN_REQUIRED Нет");
+    }
+
     #[test]
     fn labels_lengths_and_ids_are_read() {
         assert_eq!(label(&json!({"simpleText": "Песня"})), "Песня");
@@ -1902,6 +1976,30 @@ mod tests {
                 .unwrap_err()
                 .contains("no direct link")
         );
+    }
+
+    /// The order YouTube gives them in (December 2026): the dubs first, the original last.
+    #[test]
+    fn a_dubbed_video_is_heard_in_its_own_language() {
+        let format = |url: &str, more: Value| {
+            let mut f = json!({"itag": 140, "mimeType": "audio/mp4", "url": format!("https://r1.googlevideo.com/{url}")});
+            f.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            f
+        };
+        let picked = |formats: Vec<Value>| {
+            let data = json!({"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": formats}});
+            aac_stream(&data).unwrap().url.rsplit('/').next().unwrap().to_owned()
+        };
+        let en = format("en", json!({"audioTrack": {"id": "en-US.10", "audioIsDefault": false, "isAutoDubbed": true}}));
+        let de = format("de", json!({"audioTrack": {"id": "de.3", "audioIsDefault": false}}));
+        let ru = format("ru", json!({"audioTrack": {"id": "ru.4", "audioIsDefault": true}}));
+        let ru_level = format("ru-level", json!({"isDrc": true, "audioTrack": {"id": "ru.4", "audioIsDefault": true}}));
+        assert_eq!(picked(vec![en.clone(), de.clone(), ru_level, ru]), "ru");
+        // None marked: a dub made by people before a machine's.
+        assert_eq!(picked(vec![en, de]), "de");
+        // One language: the plain sound, not the levelled copy.
+        let (plain, level) = (format("plain", json!({})), format("level", json!({"isDrc": true})));
+        assert_eq!(picked(vec![level, plain]), "plain");
     }
 
     #[test]
