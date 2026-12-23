@@ -14,6 +14,7 @@ mod rawfake;
 mod soundcloud;
 mod strategy;
 mod voice;
+mod watch;
 mod youtube;
 mod volume_guard;
 
@@ -77,6 +78,8 @@ soundiya - SoundCloud for Yandex Stations
   soundiya ytlogin            sign in to YouTube as a TV: prints the code for google.com/device
   soundiya ytauth             the YouTube sign-in: signed in, or the code still waited for
   soundiya ytlogout           forget the YouTube sign-in
+  soundiya ytwatch on|off     tell YouTube what plays, for the account's watch history and its
+                              recommendations; videos made for children are not told (off by default)
   soundiya ytcheck            what each YouTube list gives here (search, mix, likes, feeds, playlists)
   soundiya ytcheck lists      why the account's lists are empty: their pages, its other channels
   soundiya ytcheck VIDEO      whether each YouTube player gives that video's audio (a link or id)
@@ -171,6 +174,7 @@ fn main() -> ExitCode {
         "ytauth" => command_line("YTAUTH", ""),
         "ytcheck" => command_line("YTCHECK", &rest),
         "ytlogout" => command_line("YTLOGOUT", ""),
+        "ytwatch" => command_line("YTWATCH", &rest),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -445,6 +449,9 @@ struct App {
     /// pending one.
     sleep_at: Option<Instant>,
     sleep_id: u64,
+    /// How much of the current YouTube track was heard, and when that was last counted.
+    heard: watch::Heard,
+    heard_at: Instant,
 }
 
 impl App {
@@ -460,6 +467,23 @@ impl App {
         let client = self.client.clone();
         tokio::spawn(async move { client.warm().await });
         self.prefetch_next();
+    }
+
+    /// Counts what is heard of a YouTube track and has YouTube told (`ytwatch on`).
+    fn count_heard(&mut self) {
+        let passed = self.heard_at.elapsed();
+        self.heard_at = Instant::now();
+        let video = self
+            .queue
+            .get(self.index)
+            .filter(|_| self.active())
+            .and_then(|track| track.youtube.as_deref());
+        let playing = self.player.state() == PLAYING && self.client.youtube.watch_on();
+        let position = self.player.shared.position_ms.load(Ordering::Relaxed);
+        if let Some(tell) = self.heard.tick(video, playing, position, passed) {
+            let client = self.client.clone();
+            tokio::spawn(async move { client.youtube.tell(tell).await });
+        }
     }
 
     /// Near the end of a track the next one is about to start on its own.
@@ -1145,6 +1169,8 @@ async fn daemon(options: Options) -> Result<(), String> {
         prefetch: Arc::new(Mutex::new(None)),
         sleep_at: None,
         sleep_id: 0,
+        heard: watch::Heard::default(),
+        heard_at: Instant::now(),
         last_query: fs::read_to_string(options.state_dir.join("last-query"))
             .ok()
             .map(|s| s.trim().to_owned())
@@ -1169,6 +1195,7 @@ async fn daemon(options: Options) -> Result<(), String> {
             _ = listening.notified() => app.listening(),
             _ = tick.tick() => {
                 app.prefetch_near_end();
+                app.count_heard();
                 let state = app.player.state();
                 app.guard.set_playing(state == PLAYING);
                 buttons_active.store(app.active(), Ordering::Release);
