@@ -94,6 +94,15 @@ fn video_ids(argument: &str) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// `YMPLAYIDS id1,id2`: Yandex Music track ids, in the order to play them.
+fn yandex_ids(argument: &str) -> Result<Vec<String>, String> {
+    let ids: Vec<String> = argument.split(',').map(|id| id.trim().to_owned()).collect();
+    if ids.len() > MAX_IDS || !ids.iter().all(|id| crate::yandex::valid_id(id)) {
+        return Err(format!("ymplayids takes 1 to {MAX_IDS} track ids: id1,id2"));
+    }
+    Ok(ids)
+}
+
 fn signed_in(context: &Context) -> Result<(), String> {
     if context.client.logged_in() {
         Ok(())
@@ -381,6 +390,45 @@ async fn handle(
             context.client.youtube.logout().await;
             Ok("ytlogout".into())
         }
+        // Yandex Music: the same with the listener's Plus account (see `yandex`).
+        "YMPLAY" if !argument.is_empty() => send(sender, Intent::Yandex(argument.to_owned())),
+        "YMPLAY" => Err("missing search query".into()),
+        "YMLIKES" => send(sender, Intent::YandexLikes),
+        "YMFIND" if !argument.is_empty() => {
+            Ok(listing(&context.client.yandex.search(argument, 30).await?))
+        }
+        "YMFIND" => Err("missing search query".into()),
+        "YMLIKED" => Ok(listing(
+            &context.client.yandex.liked(crate::yandex::MAX_LIKED).await?,
+        )),
+        command @ ("YMALBUMS" | "YMARTISTS") => {
+            use crate::yandex::Kind;
+            let kind = if command == "YMALBUMS" { Kind::Album } else { Kind::Artist };
+            let shelf = context.client.yandex.shelf(kind).await?;
+            Ok(serde_json::to_string(&shelf).unwrap_or_else(|_| "[]".to_owned()))
+        }
+        command @ ("YMLIST" | "YMOPEN") => {
+            let (kind, id) = crate::yandex::list_of(argument)
+                .ok_or("ymlist and ymopen take album <id> or artist <id>")?;
+            if command == "YMOPEN" {
+                send(sender, Intent::YandexList(kind, id))
+            } else {
+                Ok(listing(&context.client.yandex.list(kind, &id).await?))
+            }
+        }
+        "YMPLAYIDS" => send(sender, Intent::YandexTracks(yandex_ids(argument)?)),
+        "YMLOGIN" => context
+            .client
+            .yandex
+            .begin_login()
+            .await
+            .map(|status| status.to_string()),
+        "YMAUTH" => Ok(context.client.yandex.status().to_string()),
+        "YMLOGOUT" => {
+            context.client.yandex.logout().await;
+            Ok("ymlogout".into())
+        }
+        "YMCHECK" => Ok(context.client.yandex.check().await),
         "FAV" => send(sender, Intent::Favorites),
         "PLAYLIST" if !argument.is_empty() => send(sender, Intent::Playlist(argument.to_owned())),
         "PLAYLIST" => Err("missing playlist name".into()),
@@ -403,7 +451,8 @@ async fn handle(
             signed_in(context)?;
             Ok(listing(&context.client.liked_tracks(100).await?))
         }
-        // `LIKE sc <track id>` or `LIKE yt <video id>`, and `UNLIKE`: the signed-in user's likes.
+        // `LIKE sc <track id>`, `LIKE yt <video id>` or `LIKE ym <track id>`, and `UNLIKE`: the
+        // signed-in user's likes.
         command @ ("LIKE" | "UNLIKE") => {
             let on = command == "LIKE";
             match like_target(argument)? {
@@ -412,6 +461,7 @@ async fn handle(
                     context.client.like(id, on).await?;
                 }
                 Liked::YouTube(video) => context.client.youtube.rate(&video, on).await?,
+                Liked::Yandex(id) => context.client.yandex.like(&id, on).await?,
             }
             Ok(if on { "liked" } else { "unliked" }.into())
         }
@@ -540,20 +590,22 @@ fn volume_target(argument: &str, current: u16) -> Option<u16> {
 enum Liked {
     SoundCloud(u64),
     YouTube(String),
+    Yandex(String),
 }
 
 fn like_target(argument: &str) -> Result<Liked, String> {
-    let wrong = || "like takes sc <track id> or yt <video id>".to_owned();
+    let wrong = || "like takes sc <track id>, yt <video id> or ym <track id>".to_owned();
     match argument.split_once(' ').ok_or_else(wrong)? {
         ("sc", id) => id.parse().map(Liked::SoundCloud).map_err(|_| wrong()),
         ("yt", id) if crate::youtube::valid_id(id) => Ok(Liked::YouTube(id.to_owned())),
+        ("ym", id) if crate::yandex::valid_id(id) => Ok(Liked::Yandex(id.to_owned())),
         _ => Err(wrong()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Liked, like_target, pump, track_ids, video_ids, volume_target};
+    use super::{Liked, like_target, pump, track_ids, video_ids, volume_target, yandex_ids};
 
     #[test]
     fn like_takes_a_source_and_its_id() {
@@ -562,7 +614,8 @@ mod tests {
             like_target("yt dQw4w9WgXcQ"),
             Ok(Liked::YouTube("dQw4w9WgXcQ".into()))
         );
-        for bad in ["", "sc", "sc x", "yt", "yt ../x", "yt a b", "vk 1", "sc -1"] {
+        assert_eq!(like_target("ym 123456"), Ok(Liked::Yandex("123456".into())));
+        for bad in ["", "sc", "sc x", "yt", "yt ../x", "yt a b", "vk 1", "sc -1", "ym", "ym ../1", "ym 1 2"] {
             assert!(like_target(bad).is_err(), "{bad}");
         }
     }
@@ -623,6 +676,14 @@ mod tests {
         }
         let many: Vec<String> = (0..101).map(|_| "dQw4w9WgXcQ".to_owned()).collect();
         assert!(video_ids(&many.join(",")).is_err());
+    }
+    #[test]
+    fn ymplayids_takes_a_bounded_list_of_track_ids() {
+        assert_eq!(yandex_ids("101, 202"), Ok(vec!["101".to_owned(), "202".to_owned()]));
+        for bad in ["", "1,,2", "1,../2", "1 2", "1&x=2"] {
+            assert!(yandex_ids(bad).is_err(), "{bad}");
+        }
+        assert!(yandex_ids(&vec!["7"; 101].join(",")).is_err());
     }
     #[test]
     fn volume_takes_a_level_or_a_step() {

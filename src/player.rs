@@ -702,7 +702,10 @@ async fn fetch_range(
             Got::Part
         }
         200 if start == 0 => Got::Whole,
-        403 => return (0, Err(RangeError::TooLarge)),
+        // Yandex's servers answer 410 to a link that has run out.
+        403 | 410 => return (0, Err(RangeError::TooLarge)),
+        // Past the end: a file whose length was not known ended just where the last range did.
+        416 if start > 0 => return (0, Ok(Got::Part)),
         _ => return (0, fail(format!("audio download: HTTP {status}"), status.is_server_error())),
     };
     let mut sent = 0u64;
@@ -1801,7 +1804,15 @@ mod ranged_tests {
                     let first_link = line.lines().next().is_some_and(|l| l.contains("id=1 "));
                     let its_agent = line.contains("user-agent: another player");
                     if b - a + 1 > largest || (a >= worn && (first_link || !its_agent)) {
-                        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        // A link of Yandex's that has run out is "gone".
+                        let gone = line.lines().next().is_some_and(|l| l.contains("gone=1"));
+                        let status = if gone { "410 Gone" } else { "403 Forbidden" };
+                        let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    if a >= data.len() as u64 {
+                        let _ = socket.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
                     let end = (b as usize + 1).min(data.len());
@@ -1867,6 +1878,11 @@ mod ranged_tests {
         // The length unknown: a short range is the end.
         let (url, _) = server(data.clone(), false).await;
         assert_eq!(download(&url, 0).await.unwrap(), data);
+        // Or, when the last range was a full one, the server's word that there is no more.
+        let even = data[..(FIRST_RANGE + 2 * NEXT_RANGE) as usize].to_vec();
+        let (url, asked) = server(even.clone(), false).await;
+        assert_eq!(download(&url, 0).await.unwrap(), even);
+        assert_eq!(asked.lock().unwrap().len(), 4);
         // Ranges refused as too large are halved until they are taken.
         let (url, asked) = server_limited(data.clone(), false, 70_000).await;
         assert_eq!(download(&url, data.len() as u64).await.unwrap(), data);
@@ -1947,6 +1963,43 @@ mod ranged_tests {
 
     /// The whole way YouTube audio goes: ranges of a DASH-style AAC file (ftyp, moov, sidx,
     /// moof/mdat…, as itag 140), through the fMP4 reader into the AAC decoder.
+    /// Yandex Music: the length is not known, and a link that has run out is "gone" (410).
+    #[tokio::test]
+    async fn a_file_of_unknown_length_goes_on_with_a_new_link_when_the_old_is_gone() {
+        let data: Vec<u8> = (0..(2 << 20) + 99).map(|i: u32| (i % 249) as u8).collect();
+        let (url, _) = server_worn(data.clone(), false, u64::MAX, 1 << 20).await;
+        let url = url.replace("?id=1", "?gone=1&id=1");
+        let fresh = url.replace("id=1", "id=2");
+        let relink: Relink = Arc::new(move || {
+            let url = fresh.clone();
+            Box::pin(async move { Ok(Fresh { url, length: 0, agent: Some("another player"), via: "test" }) })
+        });
+        assert_eq!(download_relinked(&url, 0, Some(relink)).await.unwrap(), data);
+    }
+
+    /// An MP3 with a tag before the music: a cover in it may hold what looks like a frame.
+    #[tokio::test]
+    async fn an_mp3_with_a_tag_in_ranges_decodes() {
+        let tag: Vec<u8> = [0xff, 0xfb, 0x90, 0x00, 0x11, 0x22].repeat(5_000);
+        let size = tag.len() as u32;
+        let mut data = b"ID3\x03\x00\x00".to_vec();
+        data.extend([21, 14, 7, 0].map(|shift| (size >> shift & 0x7f) as u8));
+        // One frame, "PRIV", over the whole tag.
+        data.extend(b"PRIV");
+        data.extend((size - 10).to_be_bytes());
+        data.extend([0, 0]);
+        data.extend(&tag[10..]);
+        // Silence: 128 kbit/s, 44.1 kHz, stereo; 417 bytes and 1152 samples a frame.
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+        data.extend(frame.repeat(120));
+        let (url, _) = server(data, false).await;
+        let stream = Stream { url, hls: false, codec: Codec::Mp3, ranged: Some(0), agent: None };
+        let (rate, frames) = probe(reqwest::Client::new(), stream).await.unwrap();
+        assert_eq!(rate, 44_100);
+        assert!(frames >= 88_200, "{frames}");
+    }
+
     #[tokio::test]
     async fn youtube_style_aac_in_fragmented_mp4_decodes() {
         let dir = std::env::temp_dir().join(format!("dash-{}", uuid::Uuid::new_v4().simple()));
