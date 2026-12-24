@@ -41,6 +41,16 @@ for c in "${patches[@]}"; do
     fi
 done
 
+# Upstream may raise its version and leave Cargo.lock at the old one (v0.1.11 did), which --locked
+# refuses: that one line follows Cargo.toml.
+version=$(sed -n 's/^version *= *"\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+locked=$(sed -n '/^name = "soundiya"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+if [[ -n $version && -n $locked && $version != "$locked" ]]; then
+    sed -i '/^name = "soundiya"$/{n;s/^version = ".*"$/version = "'"$version"'"/}' Cargo.lock
+    git commit --quiet --no-verify -m "Cargo.lock: soundiya $version, as in Cargo.toml" -- Cargo.lock
+    echo "Cargo.lock: soundiya $locked -> $version"
+fi
+
 # A release tag carrying workflow files could not be pushed with the Actions token.
 if ! git diff --quiet "$upc" HEAD -- .github; then
     echo "a patch touches .github/: keep workflow changes in their own commits" >&2
