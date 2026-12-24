@@ -5,6 +5,7 @@ use crate::{
     md5,
     player::Fresh,
     soundcloud::{Codec, Stream, Track},
+    wave::{self, Settings},
 };
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +39,9 @@ const BATCH: usize = 100;
 const REMEMBERED: usize = 1000;
 /// Whether the account has Plus is asked again this often.
 const ACCOUNT_FOR: Duration = Duration::from_secs(3600);
+/// Tracks of the wave taken from one answer at most.
+const MAX_WAVE: usize = 25;
+const WAVE_FROM: &str = "radio-mobile-user-onyourwave-default";
 /// The best MP3 there is; higher rates come only in other formats.
 const MAX_BITRATE: u64 = 320;
 
@@ -75,8 +79,26 @@ pub struct Yandex {
     login: Mutex<Login>,
     /// Tracks listed lately, by id.
     listed: Mutex<HashMap<String, Track>>,
+    /// «Моя волна»: its session, and which session and batch each of its tracks came from.
+    session: Mutex<String>,
+    waved: Mutex<HashMap<String, Waved>>,
     /// A second of waiting for the code; shorter in tests.
     second: Duration,
+}
+
+/// Where a track of the wave is from: Yandex is told by these how it was received.
+#[derive(Clone)]
+struct Waved {
+    session: String,
+    batch: String,
+    key: String,
+}
+
+/// A request's body.
+enum Body<'a> {
+    None,
+    Form(&'a [(&'a str, &'a str)]),
+    Json(Value),
 }
 
 /// What a list of tracks belongs to.
@@ -84,14 +106,16 @@ pub struct Yandex {
 pub enum Kind {
     Album,
     Artist,
+    /// Its id is the owner's number and its own: `77:3`.
+    Playlist,
 }
 
-/// A liked album or artist, as the panel lists it.
+/// An album, an artist or a playlist, as the panel lists it.
 #[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct Shelved {
     pub id: String,
     pub title: String,
-    /// An album's artist; empty for an artist.
+    /// An album's artist; empty for the others.
     pub artist: String,
     pub count: u64,
     pub art: String,
@@ -102,12 +126,20 @@ pub fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// `album <id>` or `artist <id>`.
+/// A playlist's owner and its number among theirs.
+fn playlist_of(id: &str) -> Option<(&str, &str)> {
+    let number = |s: &str| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    id.split_once(':')
+        .filter(|(owner, kind)| number(owner) && number(kind))
+}
+
+/// `album <id>`, `artist <id>` or `playlist <owner>:<number>`.
 pub fn list_of(argument: &str) -> Option<(Kind, String)> {
     let (kind, id) = argument.trim().split_once(' ')?;
     let kind = match kind {
         "album" => Kind::Album,
         "artist" => Kind::Artist,
+        "playlist" => return playlist_of(id).map(|_| (Kind::Playlist, id.to_owned())),
         _ => return None,
     };
     valid_id(id).then(|| (kind, id.to_owned()))
@@ -246,6 +278,47 @@ fn shelf(list: &Value, kind: Kind) -> Vec<Shelved> {
         .collect()
 }
 
+/// A playlist, as the account's list or the feed has it; an empty one is left out.
+fn playlist(value: &Value) -> Option<Shelved> {
+    let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+    let owner = number(&value["owner"]["uid"]).or_else(|| number(&value["uid"]))?;
+    let count = number(&value["trackCount"]);
+    if count == Some(0) {
+        return None;
+    }
+    let cover_of = &value["cover"];
+    Some(Shelved {
+        id: format!("{owner}:{}", number(&value["kind"])?),
+        title: Some(text(&value["title"])).filter(|t| !t.is_empty())?,
+        artist: String::new(),
+        count: count.unwrap_or(0),
+        art: cover(&[
+            &cover_of["uri"],
+            &value["coverUri"],
+            &value["ogImage"],
+            &cover_of["itemsUri"][0],
+        ]),
+    })
+}
+
+/// How the wave names a track: `track:album`, the album if it is known.
+fn wave_key(track: &Track) -> Option<String> {
+    let id = track.yandex.as_ref()?;
+    let album = track
+        .url
+        .split_once("/album/")
+        .and_then(|(_, rest)| rest.split('/').next());
+    Some(album.map_or_else(|| id.clone(), |album| format!("{id}:{album}")))
+}
+
+/// A session's id goes into addresses: nothing that would change where they lead.
+fn session_id(value: &Value) -> Option<String> {
+    let id = value.as_str()?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.:=".contains(&b);
+    ((1..=200).contains(&id.len()) && id.bytes().all(plain) && !id.starts_with('.'))
+        .then(|| id.to_owned())
+}
+
 /// Of the formats of a track, the address that tells where its best MP3 is, and its bitrate.
 /// Without Plus there are only previews of half a minute, and those are not played.
 fn best_mp3(formats: &Value) -> Result<(String, u64), String> {
@@ -358,6 +431,8 @@ impl Yandex {
             asked: tokio::sync::Mutex::default(),
             login: Mutex::default(),
             listed: Mutex::default(),
+            session: Mutex::default(),
+            waved: Mutex::default(),
             second,
         })
     }
@@ -400,11 +475,27 @@ impl Yandex {
         query: &[(&str, &str)],
         form: Option<&[(&str, &str)]>,
     ) -> Result<Value, String> {
+        self.send(path, query, form.map_or(Body::None, Body::Form))
+            .await
+    }
+
+    /// The same, with a body of either kind.
+    async fn send(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Body<'_>,
+    ) -> Result<Value, String> {
         let token = self.account_now()?.token;
         let url = format!("{}{path}", self.api);
-        let request = match form {
-            Some(form) => self.http.post(url).form(form),
-            None => self.http.get(url),
+        let request = match body {
+            Body::None => self.http.get(url),
+            Body::Form(form) => self.http.post(url).form(form),
+            Body::Json(value) => self
+                .http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(value.to_string()),
         };
         let response = request
             .query(query)
@@ -554,7 +645,7 @@ impl Yandex {
         self.tracks(&ids).await
     }
 
-    /// The account's liked albums or artists.
+    /// The account's liked albums or artists, or its playlists.
     pub async fn shelf(&self, kind: Kind) -> Result<Vec<Shelved>, String> {
         let uid = self.account().await?.uid;
         let list = match kind {
@@ -574,12 +665,57 @@ impl Yandex {
                 )
                 .await?
             }
+            Kind::Playlist => return self.playlists(uid).await,
         };
         Ok(shelf(&list, kind))
     }
 
-    /// The tracks of an album, in its order, or an artist's, the best known first.
+    /// The playlists: those Yandex makes for the account ("Плейлист дня"), then its own.
+    async fn playlists(&self, uid: u64) -> Result<Vec<Shelved>, String> {
+        let own = format!("/users/{uid}/playlists/list");
+        let (made, own) = tokio::join!(self.call("/feed", &[], None), self.call(&own, &[], None));
+        // Either is worth showing without the other.
+        let (made, own) = match (made, own) {
+            (Err(_), Err(e)) => return Err(e),
+            (made, own) => (made.unwrap_or_default(), own.unwrap_or_default()),
+        };
+        let made = made["generatedPlaylists"].as_array().into_iter().flatten();
+        let own = own.as_array().into_iter().flatten();
+        let mut all: Vec<Shelved> = Vec::new();
+        for found in made.map(|p| &p["data"]).chain(own).filter_map(playlist) {
+            if all.len() < MAX_SHELF && all.iter().all(|p| p.id != found.id) {
+                all.push(found);
+            }
+        }
+        Ok(all)
+    }
+
+    /// The tracks of a playlist, in its order.
+    async fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>, String> {
+        let (owner, kind) = playlist_of(id).ok_or("Yandex Music: a bad id")?;
+        let found = self
+            .call(&format!("/users/{owner}/playlists/{kind}"), &[], None)
+            .await?;
+        let list = found["tracks"].as_array().map_or(&[][..], Vec::as_slice);
+        if list.iter().any(|t| t["track"].is_object()) {
+            let tracks = tracks_of(&found["tracks"], MAX_LIKED);
+            self.remember(&tracks);
+            return Ok(tracks);
+        }
+        // The numbers alone: what they are is asked for.
+        let ids: Vec<String> = list
+            .iter()
+            .filter_map(|t| id_of(&t["id"]))
+            .take(MAX_LIKED)
+            .collect();
+        self.tracks(&ids).await
+    }
+
+    /// The tracks of an album or a playlist, in its order, or an artist's, the best known first.
     pub async fn list(&self, kind: Kind, id: &str) -> Result<Vec<Track>, String> {
+        if kind == Kind::Playlist {
+            return self.playlist_tracks(id).await;
+        }
         if !valid_id(id) {
             return Err("Yandex Music: a bad id".into());
         }
@@ -601,6 +737,7 @@ impl Yandex {
                     .await?;
                 tracks_of(&found["tracks"], MAX_LIKED)
             }
+            Kind::Playlist => Vec::new(),
         };
         self.remember(&tracks);
         Ok(tracks)
@@ -632,7 +769,147 @@ impl Yandex {
             Some(&[("track-ids", id)]),
         )
         .await?;
+        self.wave_tell(if on { "like" } else { "unlike" }, id, None)
+            .await;
         Ok(())
+    }
+
+    /// Asks Yandex not to recommend a track any more.
+    pub async fn dislike(&self, id: &str) -> Result<(), String> {
+        if !valid_id(id) {
+            return Err("Yandex Music: a bad id".into());
+        }
+        let uid = self.account().await?.uid;
+        self.call(
+            &format!("/users/{uid}/dislikes/tracks/add-multiple"),
+            &[],
+            Some(&[("track-ids", id)]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    // ---- «Моя волна» ----
+
+    pub fn wave_settings(&self) -> Settings {
+        Settings::load(&self.state_dir)
+    }
+
+    pub fn tune_wave(&self, settings: Settings) -> Result<(), String> {
+        settings.save(&self.state_dir)
+    }
+
+    /// A new session of the wave, by the settings, without the tracks already `had`: its id, the
+    /// batch and the first tracks.
+    async fn wave_session(&self, had: &[Track]) -> Result<(String, String, Vec<Track>), String> {
+        let queue: Vec<String> = had.iter().filter_map(wave_key).collect();
+        let mut asked = json!({
+            "seeds": self.wave_settings().seeds(),
+            "includeTracksInResponse": true,
+            "includeWaveModel": false,
+            "interactive": true,
+        });
+        if !queue.is_empty() {
+            asked["queue"] = json!(queue);
+        }
+        let given = self
+            .send("/rotor/session/new", &[], Body::Json(asked))
+            .await?;
+        let session =
+            session_id(&given["radioSessionId"]).ok_or("Yandex Music gave no wave session")?;
+        let tracks = tracks_of(&given["sequence"], MAX_WAVE);
+        if tracks.is_empty() {
+            return Err("Yandex Music: the wave is empty".into());
+        }
+        Ok((session, text(&given["batchId"]), tracks))
+    }
+
+    fn waved(&self, session: &str, batch: &str, tracks: &[Track]) {
+        let mut waved = self.waved.lock().unwrap();
+        if waved.len() + tracks.len() > REMEMBERED {
+            waved.clear();
+        }
+        for track in tracks {
+            if let (Some(id), Some(key)) = (&track.yandex, wave_key(track)) {
+                let from = Waved {
+                    session: session.to_owned(),
+                    batch: batch.to_owned(),
+                    key,
+                };
+                waved.insert(id.clone(), from);
+            }
+        }
+        self.remember(tracks);
+    }
+
+    /// Starts the wave: its first tracks, without those already `had`.
+    pub async fn wave(&self, had: &[Track]) -> Result<Vec<Track>, String> {
+        let (session, batch, tracks) = self.wave_session(had).await?;
+        self.waved(&session, &batch, &tracks);
+        *self.session.lock().unwrap() = session.clone();
+        self.wave_event(
+            &session,
+            &batch,
+            json!({"type": "radioStarted", "from": WAVE_FROM}),
+        )
+        .await;
+        Ok(tracks)
+    }
+
+    /// The wave's next tracks after those it gave (`had`, the latest last). A session Yandex has
+    /// forgotten is replaced by a new one.
+    pub async fn wave_more(&self, had: &[Track]) -> Result<Vec<Track>, String> {
+        let session = self.session.lock().unwrap().clone();
+        if session.is_empty() {
+            return self.wave(had).await;
+        }
+        let queue: Vec<String> = had.iter().filter_map(wave_key).collect();
+        let path = format!("/rotor/session/{session}/tracks");
+        let given = self
+            .send(&path, &[], Body::Json(json!({ "queue": queue })))
+            .await;
+        match given {
+            Ok(given) if given["unknownSession"] != true => {
+                let tracks = tracks_of(&given["sequence"], MAX_WAVE);
+                if !tracks.is_empty() {
+                    self.waved(&session, &text(&given["batchId"]), &tracks);
+                    return Ok(tracks);
+                }
+            }
+            // No connection, or the sign-in is over: a new session would not come either.
+            Err(e) if !e.starts_with("Yandex Music: HTTP") => return Err(e),
+            _ => {}
+        }
+        self.wave(had).await
+    }
+
+    /// Tells the wave how a track of its own was received; about others it says nothing.
+    pub async fn wave_tell(&self, what: &str, id: &str, seconds: Option<u64>) {
+        let Some(from) = self.waved.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        let mut event = json!({"type": what, "trackId": from.key});
+        if let Some(seconds) = seconds {
+            event["totalPlayedSeconds"] = json!(seconds);
+        }
+        self.wave_event(&from.session, &from.batch, event).await;
+    }
+
+    async fn wave_event(&self, session: &str, batch: &str, mut event: Value) {
+        event["timestamp"] = json!(wave::now());
+        let mut said = json!({ "event": event });
+        if !batch.is_empty() {
+            said["batchId"] = json!(batch);
+        }
+        // Where the playing began stands next to the event, or in it: clients differ.
+        if !event["from"].is_null() {
+            said["from"] = event["from"].clone();
+        }
+        let path = format!("/rotor/session/{session}/feedback");
+        if let Err(e) = self.send(&path, &[], Body::Json(said)).await {
+            let what = event["type"].as_str().unwrap_or_default();
+            eprintln!("yandex: the wave was not told of {what}: {e}");
+        }
     }
 
     /// The link to the track's audio and its bitrate. It is good for a short while only.
@@ -886,6 +1163,24 @@ impl Yandex {
         tell(
             "артисты",
             self.shelf(Kind::Artist).await.map(|a| a.len().to_string()),
+        );
+        let playlists = self.shelf(Kind::Playlist).await;
+        let one = playlists.as_ref().ok().and_then(|p| p.first()).cloned();
+        tell("плейлисты", playlists.map(|p| p.len().to_string()));
+        if let Some(one) = one {
+            tell(
+                "первый плейлист",
+                self.list(Kind::Playlist, &one.id)
+                    .await
+                    .map(|t| format!("{} треков", t.len())),
+            );
+        }
+        // A session that nothing is played from: the wave does not learn from it.
+        tell(
+            "моя волна",
+            self.wave_session(&[])
+                .await
+                .map(|(_, _, t)| format!("{} треков", t.len())),
         );
         if let Some(id) = first {
             let link = self.link(&id).await;
@@ -1402,6 +1697,202 @@ mod tests {
             ym.stream("5").await.unwrap_err(),
             "Yandex Music: HTTP 403 no-rights"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The wave of a made-up Yandex: the first session gives 1 and 2, more are 3 and 4.
+    fn waving(line: &str, body: &str) -> (u16, String) {
+        let songs = |ids: &[u64], more: Value| {
+            let mut answer = json!({"batchId": format!("b{}", ids[0]), "sequence": ids
+                .iter()
+                .map(|&id| json!({"type": "track", "liked": false, "track": song(id, "Песня")}))
+                .collect::<Vec<_>>()});
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            (200, json!({ "result": answer }).to_string())
+        };
+        match line {
+            "POST /rotor/session/new" if body.contains("queue") => {
+                songs(&[7, 8], json!({"radioSessionId": "second"}))
+            }
+            "POST /rotor/session/new" => songs(&[1, 2], json!({"radioSessionId": "first_1-a"})),
+            "POST /rotor/session/first_1-a/tracks" if body.contains("4:9") => {
+                (200, r#"{"result":{"unknownSession":true}}"#.into())
+            }
+            "POST /rotor/session/first_1-a/tracks" => songs(&[3, 4], json!({})),
+            "GET /account/status" => (200, ACCOUNT.into()),
+            _ if line.ends_with("/feedback") => (200, r#"{"result":{}}"#.into()),
+            _ if line.starts_with("POST /users/77/") => {
+                (200, r#"{"result":{"revision":5}}"#.into())
+            }
+            _ => (404, "{}".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wave_goes_on_and_learns() {
+        let (address, asked) = yandex(waving).await;
+        let dir = folder();
+        let ym = signed_in(&dir, &address);
+        let ids = |tracks: &[Track]| -> Vec<String> {
+            tracks.iter().filter_map(|t| t.yandex.clone()).collect()
+        };
+        ym.tune_wave(Settings::read("favorite calm any").unwrap())
+            .unwrap();
+        let mut queue = ym.wave(&[]).await.unwrap();
+        assert_eq!(ids(&queue), ["1", "2"]);
+        queue.extend(ym.wave_more(&queue).await.unwrap());
+        assert_eq!(ids(&queue), ["1", "2", "3", "4"]);
+        // Each track is told of with its own session and batch; others are not.
+        ym.wave_tell("skip", "2", Some(12)).await;
+        ym.wave_tell("trackStarted", "3", None).await;
+        ym.wave_tell("trackStarted", "555", None).await;
+        ym.like("3", true).await.unwrap();
+        ym.dislike("4").await.unwrap();
+        // The session is forgotten there: a new one, without what was played.
+        assert_eq!(ids(&ym.wave_more(&queue).await.unwrap()), ["7", "8"]);
+        ym.wave_tell("trackFinished", "7", Some(200)).await;
+
+        let asked = asked.lock().unwrap().clone();
+        let bodies = |path: &str| -> Vec<Value> {
+            asked
+                .iter()
+                .filter_map(|a| {
+                    let body = a
+                        .strip_prefix(&format!("POST {path} "))?
+                        .rsplit_once(" [")?
+                        .0;
+                    serde_json::from_str(body).ok()
+                })
+                .collect()
+        };
+        assert_eq!(
+            bodies("/rotor/session/new"),
+            [
+                json!({"seeds": ["user:onyourwave", "settingDiversity:favorite", "settingMoodEnergy:calm"],
+                    "includeTracksInResponse": true, "includeWaveModel": false, "interactive": true}),
+                json!({"seeds": ["user:onyourwave", "settingDiversity:favorite", "settingMoodEnergy:calm"],
+                    "includeTracksInResponse": true, "includeWaveModel": false, "interactive": true,
+                    "queue": ["1:9", "2:9", "3:9", "4:9"]}),
+            ]
+        );
+        assert_eq!(
+            bodies("/rotor/session/first_1-a/tracks")[0],
+            json!({"queue": ["1:9", "2:9"]})
+        );
+        let told = |session: &str| -> Vec<Value> {
+            let mut told = bodies(&format!("/rotor/session/{session}/feedback"));
+            for said in &mut told {
+                let at = said["event"].as_object_mut().unwrap().remove("timestamp");
+                assert!(at.unwrap().as_str().unwrap().ends_with('Z'));
+            }
+            told
+        };
+        assert_eq!(
+            told("first_1-a"),
+            [
+                json!({"batchId": "b1", "from": WAVE_FROM, "event": {"type": "radioStarted", "from": WAVE_FROM}}),
+                json!({"batchId": "b1", "event": {"type": "skip", "trackId": "2:9", "totalPlayedSeconds": 12}}),
+                json!({"batchId": "b3", "event": {"type": "trackStarted", "trackId": "3:9"}}),
+                json!({"batchId": "b3", "event": {"type": "like", "trackId": "3:9"}}),
+            ]
+        );
+        assert_eq!(told("second").len(), 2);
+        assert!(asked.iter().any(
+            |a| a == "POST /users/77/dislikes/tracks/add-multiple track-ids=4 [oauth made-up]"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_wave_that_does_not_come_says_why() {
+        let (address, _) = yandex(|line, _| match line {
+            "POST /rotor/session/new" => (
+                200,
+                r#"{"result":{"radioSessionId":"../../users","sequence":[]}}"#.into(),
+            ),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        let dir = folder();
+        let ym = signed_in(&dir, &address);
+        assert_eq!(
+            ym.wave(&[]).await.unwrap_err(),
+            "Yandex Music gave no wave session"
+        );
+        assert_eq!(session_id(&json!("a/b")), None);
+        assert_eq!(session_id(&json!("Ab-1_2.c")).as_deref(), Some("Ab-1_2.c"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn playlists_are_listed_and_played() {
+        let (address, _) = yandex(|line, _| {
+            let list = |owner: u64, kind: u64, title: &str, count: u64| {
+                json!({"owner": {"uid": owner, "login": "x"}, "kind": kind, "title": title,
+                    "trackCount": count, "cover": {"uri": "avatars.yandex.net/get-music-user-playlist/1/%%"}})
+            };
+            match line {
+                "GET /account/status" => (200, ACCOUNT.into()),
+                "GET /feed" => (200, json!({"result": {"generatedPlaylists": [
+                    {"type": "playlistOfTheDay", "data": list(5, 1000, "Плейлист дня", 60)},
+                    {"type": "empty"},
+                ]}}).to_string()),
+                "GET /users/77/playlists/list" => (200, json!({"result": [
+                    list(77, 3, "В дорогу", 2), list(77, 4, "Пустой", 0), list(5, 1000, "Он же", 60),
+                ]}).to_string()),
+                "GET /users/5/playlists/1000" => (200, json!({"result": {"tracks": [
+                    {"id": 1, "track": song(1, "Раз")}, {"id": 2, "track": song(2, "Два")},
+                ]}}).to_string()),
+                "GET /users/77/playlists/3" => (200, json!({"result": {"tracks": [
+                    {"id": 4, "albumId": 9}, {"id": 3, "albumId": 9},
+                ]}}).to_string()),
+                "POST /tracks" => (200, json!({"result": [song(3, "Три"), song(4, "Четыре")]}).to_string()),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let dir = folder();
+        let ym = signed_in(&dir, &address);
+        let lists = ym.shelf(Kind::Playlist).await.unwrap();
+        let brief: Vec<_> = lists
+            .iter()
+            .map(|p| (p.id.as_str(), p.title.as_str(), p.count))
+            .collect();
+        assert_eq!(
+            brief,
+            [("5:1000", "Плейлист дня", 60), ("77:3", "В дорогу", 2)]
+        );
+        assert_eq!(
+            lists[0].art,
+            "https://avatars.yandex.net/get-music-user-playlist/1/400x400"
+        );
+        let titles =
+            |tracks: Vec<Track>| -> Vec<String> { tracks.into_iter().map(|t| t.title).collect() };
+        assert_eq!(
+            titles(ym.list(Kind::Playlist, "5:1000").await.unwrap()),
+            ["Раз", "Два"]
+        );
+        // The numbers alone, in the playlist's order.
+        assert_eq!(
+            titles(ym.list(Kind::Playlist, "77:3").await.unwrap()),
+            ["Четыре", "Три"]
+        );
+        assert_eq!(
+            list_of("playlist 77:3"),
+            Some((Kind::Playlist, "77:3".into()))
+        );
+        for bad in [
+            "playlist 77",
+            "playlist 77:",
+            "playlist a:3",
+            "playlist 7:3/x",
+            "album 77:3",
+        ] {
+            assert_eq!(list_of(bad), None, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
