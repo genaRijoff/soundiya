@@ -67,6 +67,8 @@ pub struct Track {
     transcodings: Vec<Transcoding>,
     /// A YouTube video rather than a SoundCloud track (see `youtube`).
     pub youtube: Option<String>,
+    /// A Yandex Music track (see `yandex`).
+    pub yandex: Option<String>,
 }
 impl Track {
     pub fn label(&self) -> String {
@@ -82,14 +84,10 @@ impl Track {
         duration_ms: u64,
         art: String,
     ) -> Track {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in video.bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-        }
         // Titles on YouTube may run over several lines: one line here, as everywhere else.
         let one_line = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
         Track {
-            id: (hash & ((1 << 52) - 1)) | (1 << 52),
+            id: (hash_of(&video) & ((1 << 52) - 1)) | (1 << 52),
             title: one_line(title),
             artist: one_line(artist),
             duration_ms,
@@ -98,9 +96,45 @@ impl Track {
             authorization: String::new(),
             transcodings: Vec::new(),
             youtube: Some(video),
+            yandex: None,
+        }
+    }
+
+    /// A Yandex Music track in the queue. Its id is derived from the track's own, above every
+    /// SoundCloud id and below every YouTube one.
+    pub fn from_yandex(
+        track: String,
+        album: Option<String>,
+        title: String,
+        artist: String,
+        duration_ms: u64,
+        art: String,
+    ) -> Track {
+        Track {
+            id: (hash_of(&track) & ((1 << 51) - 1)) | (1 << 51),
+            title,
+            artist,
+            duration_ms,
+            art,
+            url: match album {
+                Some(album) => format!("https://music.yandex.ru/album/{album}/track/{track}"),
+                None => format!("https://music.yandex.ru/track/{track}"),
+            },
+            authorization: String::new(),
+            transcodings: Vec::new(),
+            youtube: None,
+            yandex: Some(track),
         }
     }
 }
+
+/// FNV-1a: a number for an id that is text.
+fn hash_of(id: &str) -> u64 {
+    id.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stream {
     pub url: String,
@@ -141,6 +175,8 @@ pub struct Client {
     user_id: Mutex<Option<u64>>,
     /// The second source: YouTube's search, sign-in and streams.
     pub youtube: std::sync::Arc<crate::youtube::YouTube>,
+    /// Yandex Music with the listener's account; its requests go past the bypass too.
+    pub yandex: std::sync::Arc<crate::yandex::Yandex>,
 }
 
 impl Client {
@@ -175,8 +211,10 @@ impl Client {
             .ok()
             .and_then(|s| clean_token(&s));
         let youtube = std::sync::Arc::new(crate::youtube::YouTube::new(state_dir.clone())?);
+        let yandex = std::sync::Arc::new(crate::yandex::Yandex::new(state_dir.clone())?);
         Ok(Self {
             youtube,
+            yandex,
             // The whole-request timeout would cut long audio bodies, so streams get none.
             api: build(Some(Duration::from_secs(25)), false)?,
             media: build(None, false)?,
@@ -204,9 +242,16 @@ impl Client {
     pub fn media_http(&self) -> reqwest::Client {
         if (self.reuse)() { self.media_pooled.clone() } else { self.media.clone() }
     }
-    /// The client a stream is downloaded with: YouTube's own (no bypass) for its streams.
-    pub fn http_for(&self, stream: &Stream) -> reqwest::Client {
-        if stream.ranged.is_some() { self.youtube.media_http() } else { self.media_http() }
+    /// The client a track's stream is downloaded with: YouTube's and Yandex's own (no bypass)
+    /// for theirs.
+    pub fn http_for(&self, track: &Track) -> reqwest::Client {
+        if track.youtube.is_some() {
+            self.youtube.media_http()
+        } else if track.yandex.is_some() {
+            self.yandex.media_http()
+        } else {
+            self.media_http()
+        }
     }
     /// Opens a kept-alive connection to the API ahead of a request, while Alice still listens
     /// to the phrase, so the search does not wait for the TCP and TLS handshakes.
@@ -681,9 +726,17 @@ impl Client {
         self.complete(&items).await
     }
 
-    /// For a YouTube video, how to get a fresh link to its audio when the media server stops
-    /// taking the one being read (see `player::Relink`): from each of YouTube's players in turn.
+    /// For a YouTube video or a Yandex Music track, how to get a fresh link to its audio when
+    /// the media server stops taking the one being read (see `player::Relink`): from each of
+    /// YouTube's players in turn, or from Yandex again.
     pub fn relink(&self, track: &Track) -> Option<crate::player::Relink> {
+        if let Some(id) = track.yandex.clone() {
+            let yandex = self.yandex.clone();
+            return Some(std::sync::Arc::new(move || {
+                let (yandex, id) = (yandex.clone(), id.clone());
+                Box::pin(async move { yandex.fresh_stream(&id).await })
+            }));
+        }
         let video = track.youtube.clone()?;
         let youtube = self.youtube.clone();
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -700,6 +753,9 @@ impl Client {
     pub async fn stream(&self, track: &Track) -> Res<Stream> {
         if let Some(video) = &track.youtube {
             return self.youtube.stream(video).await;
+        }
+        if let Some(id) = &track.yandex {
+            return self.yandex.stream(id).await;
         }
         let mut choices: Vec<(u32, Codec, &Transcoding)> = track
             .transcodings
@@ -792,6 +848,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         authorization: v["track_authorization"].as_str().unwrap_or_default().to_owned(),
         transcodings,
         youtube: None,
+        yandex: None,
     })
 }
 
