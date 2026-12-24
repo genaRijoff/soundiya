@@ -69,6 +69,8 @@ pub struct Track {
     pub youtube: Option<String>,
     /// A Yandex Music track (see `yandex`).
     pub yandex: Option<String>,
+    /// Whose it is at Yandex Music, each artist with an id; empty for the other sources.
+    pub artists: Vec<crate::yandex::Artist>,
 }
 impl Track {
     pub fn label(&self) -> String {
@@ -97,6 +99,7 @@ impl Track {
             transcodings: Vec::new(),
             youtube: Some(video),
             yandex: None,
+            artists: Vec::new(),
         }
     }
 
@@ -124,6 +127,7 @@ impl Track {
             transcodings: Vec::new(),
             youtube: None,
             yandex: Some(track),
+            artists: Vec::new(),
         }
     }
 }
@@ -849,6 +853,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         transcodings,
         youtube: None,
         yandex: None,
+        artists: Vec::new(),
     })
 }
 
