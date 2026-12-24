@@ -482,6 +482,9 @@ struct StateView<'a> {
     volume: u16,
     /// A voice message (`VOICE`) is playing.
     voice: bool,
+    /// Whose the current track is, each with the id `YMLIST artist` takes (Yandex Music only).
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    artists: &'a [yandex::Artist],
     queue: Vec<Entry<'a>>,
 }
 #[derive(serde::Serialize)]
@@ -666,6 +669,11 @@ impl App {
             signed_in: self.client.logged_in(),
             volume,
             voice: self.player.shared.voice.load(Ordering::Acquire),
+            artists: self
+                .queue
+                .get(self.index)
+                .filter(|_| self.active())
+                .map_or(&[], |t| &t.artists),
             queue: self
                 .queue
                 .iter()
@@ -1510,7 +1518,7 @@ mod tests {
         );
     }
 
-    use super::{Entry, StateView, is_link};
+    use super::{Entry, StateView, is_link, yandex};
     #[test]
     fn state_is_one_line_of_json() {
         let view = StateView {
@@ -1523,6 +1531,7 @@ mod tests {
             signed_in: true,
             volume: 40,
             voice: false,
+            artists: &[],
             queue: vec![
                 Entry {
                     id: 1,
@@ -1548,6 +1557,10 @@ mod tests {
             json,
             r#"{"state":"playing","index":2,"position":61,"repeat":false,"wave":true,"sleep":30,"signed_in":true,"volume":40,"voice":false,"queue":[{"id":1,"artist":"A","title":"One","duration":200,"art":"https://i1.sndcdn.com/a.jpg","url":""},{"id":2,"artist":"B \"q\"","title":"Two\nlines","duration":0,"art":"","url":""}]}"#
         );
+        // Whose the track of Yandex Music is.
+        let artists = [yandex::Artist { id: "7".into(), name: "Нина".into() }];
+        let json = serde_json::to_string(&StateView { artists: &artists, queue: vec![], ..view }).unwrap();
+        assert!(json.ends_with(r#""voice":false,"artists":[{"id":"7","name":"Нина"}],"queue":[]}"#), "{json}");
     }
     #[test]
     fn recognizes_soundcloud_links_only() {
