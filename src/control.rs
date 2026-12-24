@@ -401,15 +401,19 @@ async fn handle(
         "YMLIKED" => Ok(listing(
             &context.client.yandex.liked(crate::yandex::MAX_LIKED).await?,
         )),
-        command @ ("YMALBUMS" | "YMARTISTS") => {
+        command @ ("YMALBUMS" | "YMARTISTS" | "YMPLAYLISTS") => {
             use crate::yandex::Kind;
-            let kind = if command == "YMALBUMS" { Kind::Album } else { Kind::Artist };
+            let kind = match command {
+                "YMALBUMS" => Kind::Album,
+                "YMARTISTS" => Kind::Artist,
+                _ => Kind::Playlist,
+            };
             let shelf = context.client.yandex.shelf(kind).await?;
             Ok(serde_json::to_string(&shelf).unwrap_or_else(|_| "[]".to_owned()))
         }
         command @ ("YMLIST" | "YMOPEN") => {
             let (kind, id) = crate::yandex::list_of(argument)
-                .ok_or("ymlist and ymopen take album <id> or artist <id>")?;
+                .ok_or("ymlist and ymopen take album <id>, artist <id> or playlist <id>")?;
             if command == "YMOPEN" {
                 send(sender, Intent::YandexList(kind, id))
             } else {
@@ -417,6 +421,21 @@ async fn handle(
             }
         }
         "YMPLAYIDS" => send(sender, Intent::YandexTracks(yandex_ids(argument)?)),
+        "YMWAVE" => send(sender, Intent::YandexWave),
+        // The wave's settings, or new ones: `YMTUNE favorite calm any`.
+        "YMTUNE" => {
+            let yandex = &context.client.yandex;
+            if !argument.trim().is_empty() {
+                let settings = crate::wave::Settings::read(argument).ok_or(
+                    "ymtune takes default|favorite|discover|popular all|active|fun|calm|sad any|russian|not-russian",
+                )?;
+                if settings != yandex.wave_settings() {
+                    yandex.tune_wave(settings)?;
+                    send(sender, Intent::YandexTuned)?;
+                }
+            }
+            serde_json::to_string(&yandex.wave_settings()).map_err(|e| e.to_string())
+        }
         "YMLOGIN" => context
             .client
             .yandex
@@ -465,6 +484,15 @@ async fn handle(
             }
             Ok(if on { "liked" } else { "unliked" }.into())
         }
+        // `DISLIKE ym <track id>`: Yandex Music recommends it no more.
+        "DISLIKE" => match like_target(argument) {
+            Ok(Liked::Yandex(id)) => {
+                context.client.yandex.dislike(&id).await?;
+                send(sender, Intent::YandexDisliked(id))?;
+                Ok("disliked".into())
+            }
+            _ => Err("dislike takes ym <track id>".into()),
+        },
         "SIMILAR" => {
             let id: u64 = argument
                 .parse()

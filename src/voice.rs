@@ -69,8 +69,14 @@ pub enum Intent {
     YandexLikes,
     /// These Yandex Music tracks, in this order (the bot's panel).
     YandexTracks(Vec<String>),
-    /// An album or an artist of Yandex Music by id (the bot's panel).
+    /// An album, an artist or a playlist of Yandex Music by id (the bot's panel).
     YandexList(crate::yandex::Kind, String),
+    /// «Моя волна»: music without an end.
+    YandexWave,
+    /// The wave's settings were changed: what comes next follows them.
+    YandexTuned,
+    /// This Yandex Music track is not to be recommended: on to the next one if it plays.
+    YandexDisliked(String),
 }
 pub struct Event {
     pub intent: Intent,
