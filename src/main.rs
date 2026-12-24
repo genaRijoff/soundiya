@@ -8,6 +8,7 @@ mod ducking;
 mod fmp4;
 mod buttons;
 mod mailbox;
+mod md5;
 mod mixer;
 mod player;
 mod rawfake;
@@ -15,6 +16,7 @@ mod soundcloud;
 mod strategy;
 mod voice;
 mod watch;
+mod yandex;
 mod youtube;
 mod volume_guard;
 
@@ -83,6 +85,12 @@ soundiya - SoundCloud for Yandex Stations
   soundiya ytcheck            what each YouTube list gives here (search, mix, likes, feeds, playlists)
   soundiya ytcheck lists      why the account's lists are empty: their pages, its other channels
   soundiya ytcheck VIDEO      whether each YouTube player gives that video's audio (a link or id)
+  soundiya ym QUERY...        search Yandex Music and play (needs ymlogin and Plus)
+  soundiya ymlikes            play your liked Yandex Music tracks
+  soundiya ymlogin            sign in to Yandex: prints the code for ya.ru/device
+  soundiya ymauth             the Yandex sign-in: signed in, or the code still waited for
+  soundiya ymlogout           forget the Yandex sign-in
+  soundiya ymcheck            what works of Yandex Music here (sign-in, search, likes, audio)
   soundiya talk               Alice listens now, without her name; with the Telegram bot's
                               conversations on, what is said goes to its agent (for a wake
                               word of your own)
@@ -175,6 +183,12 @@ fn main() -> ExitCode {
         "ytcheck" => command_line("YTCHECK", &rest),
         "ytlogout" => command_line("YTLOGOUT", ""),
         "ytwatch" => command_line("YTWATCH", &rest),
+        "ym" | "yandex" => command_line("YMPLAY", &rest),
+        "ymlikes" => command_line("YMLIKES", ""),
+        "ymlogin" => command_line("YMLOGIN", ""),
+        "ymauth" => command_line("YMAUTH", ""),
+        "ymlogout" => command_line("YMLOGOUT", ""),
+        "ymcheck" => command_line("YMCHECK", ""),
         "logout" => command_line("LOGOUT", ""),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -273,11 +287,12 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 /// Sends one line to the running daemon and prints its answer.
 fn command_line(command: &str, argument: &str) -> Result<(), String> {
+    let is_check = matches!(command, "YTCHECK" | "YMCHECK");
     let mut socket = UnixStream::connect(voice::CONTROL)
         .map_err(|_| "soundiya is not running; start it with /data/opt/soundiya/start.sh".to_owned())?;
     socket
-        // `ytcheck` asks YouTube a good deal (lists, audio, HLS): it may take longer.
-        .set_read_timeout(Some(Duration::from_secs(if command == "YTCHECK" { 150 } else { 40 })))
+        // The checks ask a good deal (lists, audio, HLS): they may take longer.
+        .set_read_timeout(Some(Duration::from_secs(if is_check { 150 } else { 40 })))
         .map_err(|e| e.to_string())?;
     writeln!(socket, "{command} {argument}").map_err(|e| e.to_string())?;
     socket
@@ -287,7 +302,7 @@ fn command_line(command: &str, argument: &str) -> Result<(), String> {
     socket.read_to_string(&mut reply).map_err(|e| e.to_string())?;
     match reply.trim().split_once(' ') {
         // A report of several lines comes as one, its lines joined by " | ".
-        Some(("OK", text)) if command == "YTCHECK" => {
+        Some(("OK", text)) if is_check => {
             println!("{}", text.replace(" | ", "\n"));
             Ok(())
         }
@@ -364,6 +379,38 @@ enum Fetch {
     YouTubePlaylist(String),
     /// Songs like a YouTube video (its mix); more of its channel if there is no mix.
     YouTubeLike { video: String, channel: String },
+    /// A Yandex Music search.
+    Yandex(String),
+    /// The account's liked Yandex Music tracks.
+    YandexLikes,
+    /// Yandex Music tracks by id, in this order (the bot's panel).
+    YandexTracks(Vec<String>),
+    /// A Yandex Music album or artist by id (the bot's panel).
+    YandexList(yandex::Kind, String),
+    /// Tracks like a Yandex Music track.
+    YandexSimilar(String),
+}
+impl Fetch {
+    fn is_youtube(&self) -> bool {
+        matches!(
+            self,
+            Fetch::YouTube(_)
+                | Fetch::YouTubeLikes
+                | Fetch::YouTubeVideos(_)
+                | Fetch::YouTubePlaylist(_)
+                | Fetch::YouTubeLike { .. }
+        )
+    }
+    fn is_yandex(&self) -> bool {
+        matches!(
+            self,
+            Fetch::Yandex(_)
+                | Fetch::YandexLikes
+                | Fetch::YandexTracks(_)
+                | Fetch::YandexList(..)
+                | Fetch::YandexSimilar(_)
+        )
+    }
 }
 
 fn is_link(text: &str) -> bool {
@@ -386,6 +433,17 @@ fn youtube_failed(error: &str, from_voice: bool) -> Option<String> {
             "Сначала войдите в ютуб через телеграм-бота".to_owned()
         } else {
             "Не получилось связаться с ютубом".to_owned()
+        }
+    })
+}
+
+/// The same for Yandex Music.
+fn yandex_failed(error: &str, from_voice: bool) -> Option<String> {
+    from_voice.then(|| {
+        if error.contains("sign in") || error.contains("signed in") {
+            "Сначала войдите в Яндекс Музыку в веб-панели".to_owned()
+        } else {
+            "Не получилось связаться с Яндекс Музыкой".to_owned()
         }
     })
 }
@@ -415,7 +473,7 @@ struct Entry<'a> {
     duration: u64,
     /// The cover's address (SoundCloud's CDN), or "".
     art: &'a str,
-    /// The track's soundcloud.com page, or "".
+    /// The track's page, which tells where it is from, or "".
     url: &'a str,
 }
 
@@ -630,7 +688,7 @@ impl App {
             match stream {
                 Ok(stream) if player.is_current(generation) => {
                     let relink = client.relink(&track);
-                    let source = player.open(generation, client.http_for(&stream), stream, relink);
+                    let source = player.open(generation, client.http_for(&track), stream, relink);
                     player.play_from(generation, source, from_ms);
                 }
                 Ok(_) => {}
@@ -695,14 +753,7 @@ impl App {
             self.native,
             self.messages.clone(),
         );
-        let youtube = matches!(
-            what,
-            Fetch::YouTube(_)
-                | Fetch::YouTubeLikes
-                | Fetch::YouTubeVideos(_)
-                | Fetch::YouTubePlaylist(_)
-                | Fetch::YouTubeLike { .. }
-        );
+        let (youtube, yandex) = (what.is_youtube(), what.is_yandex());
         tokio::spawn(async move {
             let _ = voice::prepare_playback(native, from_voice).await;
             let found: Result<Vec<Track>, String> = match what {
@@ -714,6 +765,11 @@ impl App {
                     Ok(tracks) if !tracks.is_empty() => Ok(tracks),
                     _ => client.youtube.search(&channel, QUEUE).await,
                 },
+                Fetch::Yandex(query) => client.yandex.search(&query, QUEUE).await,
+                Fetch::YandexLikes => client.yandex.liked(yandex::MAX_LIKED).await,
+                Fetch::YandexTracks(ids) => client.yandex.tracks(&ids).await,
+                Fetch::YandexList(kind, id) => client.yandex.list(kind, &id).await,
+                Fetch::YandexSimilar(id) => client.yandex.similar(&id, QUEUE).await,
                 Fetch::Playlist(name) => match client.playlist(&name, 100).await {
                     Ok(Some((title, tracks))) => {
                         eprintln!("playlist: {title} ({} tracks)", tracks.len());
@@ -743,6 +799,10 @@ impl App {
                 },
                 Err(e) if youtube => {
                     let say = youtube_failed(&e, from_voice);
+                    Message::Failed { request, error: e, say }
+                }
+                Err(e) if yandex => {
+                    let say = yandex_failed(&e, from_voice);
                     Message::Failed { request, error: e, say }
                 }
                 Err(e) => Message::Failed { request, error: e, say: unreachable_service(from_voice) },
@@ -890,12 +950,13 @@ impl App {
             Intent::Related if self.active() => {
                 if let Some(track) = self.queue.get(self.index) {
                     // A YouTube video: its mix (or more from its channel).
-                    let what = match &track.youtube {
-                        Some(video) => Fetch::YouTubeLike {
+                    let what = match (&track.youtube, &track.yandex) {
+                        (Some(video), _) => Fetch::YouTubeLike {
                             video: video.clone(),
                             channel: track.artist.clone(),
                         },
-                        None => Fetch::Related(track.id),
+                        (None, Some(id)) => Fetch::YandexSimilar(id.clone()),
+                        (None, None) => Fetch::Related(track.id),
                     };
                     self.load(what, from_voice);
                 }
@@ -904,6 +965,10 @@ impl App {
             Intent::YouTubeLikes => self.load(Fetch::YouTubeLikes, from_voice),
             Intent::YouTubeVideos(videos) => self.load(Fetch::YouTubeVideos(videos), from_voice),
             Intent::YouTubePlaylist(id) => self.load(Fetch::YouTubePlaylist(id), from_voice),
+            Intent::Yandex(query) => self.load(Fetch::Yandex(query), from_voice),
+            Intent::YandexLikes => self.load(Fetch::YandexLikes, from_voice),
+            Intent::YandexTracks(ids) => self.load(Fetch::YandexTracks(ids), from_voice),
+            Intent::YandexList(kind, id) => self.load(Fetch::YandexList(kind, id), from_voice),
             Intent::NowPlaying if self.active() && self.speech => {
                 if let Some(track) = self.queue.get(self.index) {
                     self.silence(from_voice);
