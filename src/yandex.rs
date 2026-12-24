@@ -425,9 +425,15 @@ impl Yandex {
             )
         })?;
         let error = &value["error"];
-        let said = [&error["message"], &error["name"], error]
+        // Mostly in "error"; a track that may not be played says so in "result".
+        let refusal = if status.is_success() {
+            &Value::Null
+        } else {
+            &value["result"]["message"]
+        };
+        let said = [&error["message"], &error["name"], error, refusal]
             .into_iter()
-            .find_map(|e| e.as_str())
+            .find_map(|e| e.as_str().filter(|e| !e.is_empty()))
             .unwrap_or_default();
         if !status.is_success() || !said.is_empty() {
             return Err(format!("Yandex Music: HTTP {} {}", status.as_u16(), said)
@@ -1361,7 +1367,10 @@ mod tests {
                 "preview": true, "downloadInfoUrl": "https://storage.example/p"}]}).to_string()),
             "GET /info?x=1&format=json" => (200, r#"{"host":"s1.example.net","path":"/a.mp3","ts":"1","s":"2"}"#.into()),
             "GET /tracks/3/download-info" => (401, r#"{"error":"session-expired"}"#.into()),
-            _ => (451, r#"{"error":{"name":"unavailable-for-legal-reasons"}}"#.into()),
+            "GET /tracks/5/download-info" => {
+                (403, r#"{"result":{"name":"track-download-info-error","message":"no-rights"}}"#.into())
+            }
+            _ => (451, r#"{"error":{"name":"Unavailable For Legal Reasons","message":""}}"#.into()),
         })
         .await;
         *place.lock().unwrap() = address.clone();
@@ -1387,7 +1396,11 @@ mod tests {
         );
         assert_eq!(
             ym.stream("4").await.unwrap_err(),
-            "Yandex Music: HTTP 451 unavailable-for-legal-reasons"
+            "Yandex Music: HTTP 451 Unavailable For Legal Reasons"
+        );
+        assert_eq!(
+            ym.stream("5").await.unwrap_err(),
+            "Yandex Music: HTTP 403 no-rights"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
