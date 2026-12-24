@@ -356,6 +356,10 @@ async fn handle(
             let playlists = context.client.youtube.playlists(50).await?;
             Ok(serde_json::to_string(&playlists).unwrap_or_else(|_| "[]".to_owned()))
         }
+        // `YTCHANNEL <video id>`: the videos of the channel this one is from.
+        "YTCHANNEL" => Ok(listing(
+            &context.client.youtube.channel(argument, crate::youtube::MAX_FEED).await?,
+        )),
         "YTPLAYLIST" => Ok(listing(
             &context.client.youtube.playlist(argument, crate::youtube::MAX_LIKED).await?,
         )),

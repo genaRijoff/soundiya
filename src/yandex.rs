@@ -185,6 +185,25 @@ fn cover(values: &[&Value]) -> String {
     if ours { url } else { String::new() }
 }
 
+/// An artist of a track: `YMLIST artist <id>` gives the songs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+}
+
+/// The artists of a track that have a page of their own.
+fn artists_with_ids(value: &Value) -> Vec<Artist> {
+    let list = value["artists"].as_array().into_iter().flatten();
+    list.filter_map(|a| {
+        Some(Artist {
+            id: id_of(&a["id"]).filter(|id| id != "0")?,
+            name: Some(text(&a["name"])).filter(|name| !name.is_empty())?,
+        })
+    })
+    .collect()
+}
+
 fn artists(value: &Value) -> String {
     let names: Vec<String> = value["artists"]
         .as_array()
@@ -219,14 +238,16 @@ fn track(value: &Value) -> Option<Track> {
     let id = id_of(&value["id"])?;
     let title = Some(title(value)).filter(|t| !t.is_empty())?;
     let album = &value["albums"][0];
-    Some(Track::from_yandex(
+    let mut track = Track::from_yandex(
         id,
         id_of(&album["id"]),
         title,
         artists(value),
         value["durationMs"].as_u64().unwrap_or(0),
         cover(&[&value["coverUri"], &value["ogImage"], &album["coverUri"]]),
-    ))
+    );
+    track.artists = artists_with_ids(value);
+    Some(track)
 }
 
 fn tracks_of(list: &Value, limit: usize) -> Vec<Track> {
@@ -1149,6 +1170,10 @@ impl Yandex {
         }
         let found = self.search("музыка", 5).await;
         let first = found.as_ref().ok().and_then(|t| t.first()?.yandex.clone());
+        let whose = found
+            .as_ref()
+            .ok()
+            .and_then(|t| t.iter().find_map(|t| t.artists.first().cloned()));
         tell("поиск", found.map(|t| format!("{} треков", t.len())));
         tell(
             "мне нравится",
@@ -1171,6 +1196,14 @@ impl Yandex {
             tell(
                 "первый плейлист",
                 self.list(Kind::Playlist, &one.id)
+                    .await
+                    .map(|t| format!("{} треков", t.len())),
+            );
+        }
+        if let Some(artist) = whose {
+            tell(
+                "песни исполнителя",
+                self.list(Kind::Artist, &artist.id)
                     .await
                     .map(|t| format!("{} треков", t.len())),
             );
@@ -1359,6 +1392,14 @@ mod tests {
         );
         // Between SoundCloud's own numbers and those made of YouTube's ids.
         assert!((1 << 51..1 << 52).contains(&read.id));
+        // The artists that have a page: a number or a text, not «various artists» (0).
+        assert!(read.artists.is_empty());
+        value["artists"] = json!([{"id": 7, "name": "Маша"}, {"id": "8", "name": "Олег"},
+            {"id": 0, "name": "сборник"}, {"id": "9/..", "name": "x"}, {"id": 10}]);
+        let read = track(&value).unwrap();
+        let known: Vec<_> = read.artists.iter().map(|a| (&*a.id, &*a.name)).collect();
+        assert_eq!(known, [("7", "Маша"), ("8", "Олег")]);
+        assert_eq!(read.artist, "Маша, Олег, сборник, x");
         // By a number too, or together with its album; without an album the page is shorter.
         let plain = track(&json!({"id": 5, "title": "А"})).unwrap();
         assert_eq!(plain.url, "https://music.yandex.ru/track/5");
