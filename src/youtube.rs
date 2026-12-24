@@ -283,6 +283,18 @@ fn video_details(data: &Value) -> Option<Track> {
     ))
 }
 
+/// The playlist of everything on the channel a video is from (`UC…` has its uploads in `UU…`)
+/// and the channel's name, from what the player says of the video.
+fn channel_of(data: &Value) -> Option<(String, String)> {
+    let details = &data["videoDetails"];
+    let id = details["channelId"].as_str()?.strip_prefix("UC")?;
+    let name = details["author"].as_str().unwrap_or_default();
+    // One line, as the artist of a listed video.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let uploads = format!("UU{id}");
+    (id.len() == 22 && valid_playlist(&uploads)).then_some((uploads, name))
+}
+
 /// Finds a property anywhere below `value`.
 fn find<'a>(value: &'a Value, property: &str, depth: usize) -> Option<&'a Value> {
     if depth > 16 {
@@ -1704,6 +1716,33 @@ impl YouTube {
         self.signed_videos(&format!("VL{id}"), limit, false).await
     }
 
+    /// The videos of the channel `video` is from, the newest first. A list needs the sign-in,
+    /// as every playlist does; without it, or if it comes empty: what the search finds of them.
+    pub async fn channel(&self, video: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let mut found = None;
+        let mut why = "YouTube does not say whose video this is".to_owned();
+        for player in PLAY {
+            match self.player(player, video).await {
+                Ok(data) => found = channel_of(&data),
+                Err(e) => why = e,
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (uploads, name) = found.ok_or(why)?;
+        if self.status()["signed_in"] == true {
+            match self.signed_videos(&format!("VL{uploads}"), limit, true).await {
+                Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
+                Ok(_) => {}
+                Err(e) => eprintln!("youtube: the channel's videos: {e}"),
+            }
+        }
+        let mut tracks = self.search(&name, limit).await?;
+        tracks.retain(|t| t.artist == name);
+        Ok(tracks)
+    }
+
     /// The account's playlists, as the TV's library lists them.
     pub async fn playlists(&self, limit: usize) -> Result<Vec<Playlist>, String> {
         let access = self.bearer().await?;
@@ -2036,6 +2075,7 @@ impl YouTube {
         };
         let mut lines = vec![line("поиск", &search, title), line("микс", &mix, title)];
         if let Some(video) = &seed {
+            lines.push(line("канал", &self.channel(video, MAX_FEED).await, title));
             lines.extend(self.check_audio(video).await);
         }
         if self.status()["signed_in"] == true {
@@ -2493,6 +2533,20 @@ mod tests {
     fn titles_come_on_one_line() {
         let track = Track::from_youtube("aaaaaaaaaaa".into(), "Шадэ, Мот\nХИТЫ 2026  #хиты".into(), " A\tB ".into(), 1, String::new());
         assert_eq!((track.title.as_str(), track.artist.as_str()), ("Шадэ, Мот ХИТЫ 2026 #хиты", "A B"));
+    }
+
+    #[test]
+    fn a_video_tells_its_channel_and_the_channels_uploads() {
+        let of = |id: &str| {
+            channel_of(&json!({"videoDetails": {"channelId": id, "author": " Маша \n и  море "}}))
+        };
+        assert_eq!(
+            of("UCabcdefghij-_1234567890"),
+            Some(("UUabcdefghij-_1234567890".to_owned(), "Маша и море".to_owned()))
+        );
+        assert!(of("UCshort").is_none() && of("PLabcdefghij-_1234567890").is_none());
+        assert!(of("UCabcdefghij/_1234567890").is_none());
+        assert!(channel_of(&json!({"videoDetails": {"author": "Маша"}})).is_none());
     }
 
     #[test]
