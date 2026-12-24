@@ -62,6 +62,15 @@ pub enum Intent {
     YouTubeVideos(Vec<String>),
     /// A YouTube playlist by id (the bot's panel).
     YouTubePlaylist(String),
+    /// A Yandex Music search to play; console only, as what follows. By voice Yandex Music is
+    /// Alice's own.
+    Yandex(String),
+    /// The account's liked Yandex Music tracks.
+    YandexLikes,
+    /// These Yandex Music tracks, in this order (the bot's panel).
+    YandexTracks(Vec<String>),
+    /// An album or an artist of Yandex Music by id (the bot's panel).
+    YandexList(crate::yandex::Kind, String),
 }
 pub struct Event {
     pub intent: Intent,
