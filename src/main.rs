@@ -16,6 +16,7 @@ mod soundcloud;
 mod strategy;
 mod voice;
 mod watch;
+mod wave;
 mod yandex;
 mod youtube;
 mod volume_guard;
@@ -39,6 +40,11 @@ const DEFAULT_STATE: &str = "/data/opt/soundiya/state";
 const VOICE_EXPIRY: Duration = Duration::from_secs(5);
 /// How many search results are queued behind the first one.
 const QUEUE: usize = 25;
+/// Of the wave's queue: how many of its latest tracks Yandex is told of when more are asked for;
+/// past how many the played ones are dropped, and how many of those stay for "назад".
+const WAVE_KNOWN: usize = 50;
+const WAVE_KEPT: usize = 60;
+const WAVE_PLAYED: usize = 20;
 const MAX_FAILURES: u32 = 4;
 /// A prefetched stream link is used only while this fresh; the links are signed and expire.
 const PREFETCH_TTL: Duration = Duration::from_secs(60);
@@ -90,6 +96,9 @@ soundiya - SoundCloud for Yandex Stations
   soundiya ymlogin            sign in to Yandex: prints the code for ya.ru/device
   soundiya ymauth             the Yandex sign-in: signed in, or the code still waited for
   soundiya ymlogout           forget the Yandex sign-in
+  soundiya ymwave             play «Моя волна»: music without an end
+  soundiya ymtune [C M L]     its settings, or new ones: default|favorite|discover|popular
+                              all|active|fun|calm|sad any|russian|not-russian
   soundiya ymcheck            what works of Yandex Music here (sign-in, search, likes, audio)
   soundiya talk               Alice listens now, without her name; with the Telegram bot's
                               conversations on, what is said goes to its agent (for a wake
@@ -185,6 +194,8 @@ fn main() -> ExitCode {
         "ytwatch" => command_line("YTWATCH", &rest),
         "ym" | "yandex" => command_line("YMPLAY", &rest),
         "ymlikes" => command_line("YMLIKES", ""),
+        "ymwave" => command_line("YMWAVE", ""),
+        "ymtune" => command_line("YMTUNE", &rest),
         "ymlogin" => command_line("YMLOGIN", ""),
         "ymauth" => command_line("YMAUTH", ""),
         "ymlogout" => command_line("YMLOGOUT", ""),
@@ -356,6 +367,9 @@ enum Message {
     Unplayable(u64, String),
     /// The sleep timer with this id ran out.
     Sleep(u64),
+    /// More tracks of «Моя волна», the answer to the request `turn`; `fresh`: by new settings,
+    /// in place of those still to come.
+    Wave { turn: u64, fresh: bool, tracks: Result<Vec<Track>, String> },
 }
 
 /// What to put in the queue besides a plain search.
@@ -385,8 +399,10 @@ enum Fetch {
     YandexLikes,
     /// Yandex Music tracks by id, in this order (the bot's panel).
     YandexTracks(Vec<String>),
-    /// A Yandex Music album or artist by id (the bot's panel).
+    /// A Yandex Music album, artist or playlist by id (the bot's panel).
     YandexList(yandex::Kind, String),
+    /// «Моя волна» of Yandex Music.
+    YandexWave,
     /// Tracks like a Yandex Music track.
     YandexSimilar(String),
 }
@@ -408,6 +424,7 @@ impl Fetch {
                 | Fetch::YandexLikes
                 | Fetch::YandexTracks(_)
                 | Fetch::YandexList(..)
+                | Fetch::YandexWave
                 | Fetch::YandexSimilar(_)
         )
     }
@@ -457,6 +474,8 @@ struct StateView<'a> {
     index: usize,
     position: u64,
     repeat: bool,
+    /// «Моя волна» plays: the queue goes on without an end.
+    wave: bool,
     sleep: Option<u64>,
     signed_in: bool,
     /// The volume the listener chose, in percent (Alice may duck it for a moment).
@@ -502,6 +521,11 @@ struct App {
     handed_over: bool,
     /// The current track starts again when it ends; cleared when a new queue is loaded.
     repeat: bool,
+    /// Whether the queue is «Моя волна», and the requests that keep it going.
+    wave: wave::Endless,
+    /// The current track has not sounded yet: the wave is told once it does, and not again when
+    /// it starts over.
+    unheard: bool,
     prefetch: Arc<Mutex<Option<Prefetch>>>,
     /// When the sleep timer pauses the music; `sleep_id` tells a cancelled timer from the
     /// pending one.
@@ -635,6 +659,7 @@ impl App {
             index: if self.active() { self.index + 1 } else { 0 },
             position: self.player.shared.position_ms.load(Ordering::Relaxed) / 1000,
             repeat: self.repeat,
+            wave: self.wave.on() && self.active(),
             sleep: self
                 .sleep_at
                 .map(|at| at.saturating_duration_since(Instant::now()).as_secs().div_ceil(60)),
@@ -664,6 +689,74 @@ impl App {
 
     fn start(&mut self, index: usize) {
         self.start_at(index, 0);
+        self.unheard = true;
+    }
+
+    /// Tells the wave how the current track is received: what comes next depends on it.
+    fn tell_wave(&self, what: &'static str, seconds: Option<u64>) {
+        let track = self.queue.get(self.index).filter(|_| self.wave.on());
+        let Some(id) = track.and_then(|t| t.yandex.clone()) else { return };
+        let client = self.client.clone();
+        tokio::spawn(async move { client.yandex.wave_tell(what, &id, seconds).await });
+    }
+
+    /// The current track is left before its end.
+    fn tell_skipped(&self, what: &'static str) {
+        if self.active() {
+            let position = self.player.shared.position_ms.load(Ordering::Relaxed);
+            self.tell_wave(what, Some(position / 1000));
+        }
+    }
+
+    /// Keeps the wave going: more tracks before the queue ends.
+    fn fill_wave(&mut self) {
+        let left = self.queue.len().saturating_sub(self.index + 1);
+        if self.wave.due(left, self.active(), Instant::now()) {
+            self.ask_wave(false);
+        }
+    }
+
+    /// Asks for the wave's next tracks; `fresh`: by new settings, in place of those to come.
+    fn ask_wave(&mut self, fresh: bool) {
+        let turn = self.wave.ask();
+        let known = if fresh { (self.index + 1).min(self.queue.len()) } else { self.queue.len() };
+        let had = self.queue[known.saturating_sub(WAVE_KNOWN)..known].to_vec();
+        let (client, messages) = (self.client.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let tracks = if fresh {
+                client.yandex.wave(&had).await
+            } else {
+                client.yandex.wave_more(&had).await
+            };
+            let _ = messages.send(Message::Wave { turn, fresh, tracks });
+        });
+    }
+
+    fn wave_came(&mut self, fresh: bool, tracks: Result<Vec<Track>, String>) {
+        let mut tracks = tracks.unwrap_or_else(|e| {
+            eprintln!("wave: {e}");
+            Vec::new()
+        });
+        let kept = if fresh { (self.index + 1).min(self.queue.len()) } else { self.queue.len() };
+        tracks.retain(|t| self.queue[..kept].iter().all(|q| q.id != t.id));
+        if tracks.is_empty() {
+            if !self.wave.missed(Instant::now()) {
+                eprintln!("wave: no more tracks; stopping");
+            }
+            return;
+        }
+        self.queue.truncate(kept);
+        eprintln!("wave: {} more tracks", tracks.len());
+        self.queue.extend(tracks);
+        // What was played long ago goes: the queue must not grow for days.
+        if self.queue.len() > WAVE_KEPT {
+            let gone = self.index.saturating_sub(WAVE_PLAYED);
+            self.queue.drain(..gone);
+            self.index -= gone;
+        }
+        if self.wave.grew() && self.index + 1 < self.queue.len() {
+            self.start(self.index + 1);
+        }
     }
     /// Starts track `index`, skipping its first `from_ms` milliseconds (a backward seek).
     fn start_at(&mut self, index: usize, from_ms: u64) {
@@ -704,6 +797,7 @@ impl App {
             self.start(self.index + 1);
         } else {
             self.stop();
+            self.wave.ran_out();
         }
     }
 
@@ -754,6 +848,9 @@ impl App {
             self.messages.clone(),
         );
         let (youtube, yandex) = (what.is_youtube(), what.is_yandex());
+        if matches!(what, Fetch::YandexWave) {
+            self.wave.wanted(request);
+        }
         tokio::spawn(async move {
             let _ = voice::prepare_playback(native, from_voice).await;
             let found: Result<Vec<Track>, String> = match what {
@@ -770,6 +867,7 @@ impl App {
                 Fetch::YandexTracks(ids) => client.yandex.tracks(&ids).await,
                 Fetch::YandexList(kind, id) => client.yandex.list(kind, &id).await,
                 Fetch::YandexSimilar(id) => client.yandex.similar(&id, QUEUE).await,
+                Fetch::YandexWave => client.yandex.wave(&[]).await,
                 Fetch::Playlist(name) => match client.playlist(&name, 100).await {
                     Ok(Some((title, tracks))) => {
                         eprintln!("playlist: {title} ({} tracks)", tracks.len());
@@ -938,6 +1036,7 @@ impl App {
                     self.player.pause();
                 }
                 self.handed_over = true;
+                self.wave.hush();
                 eprintln!("voice: handed over to Alice (Yandex Music)");
             }
             Intent::Play(link) if is_link(&link) => self.load(Fetch::Link(link.trim().to_owned()), from_voice),
@@ -969,6 +1068,19 @@ impl App {
             Intent::YandexLikes => self.load(Fetch::YandexLikes, from_voice),
             Intent::YandexTracks(ids) => self.load(Fetch::YandexTracks(ids), from_voice),
             Intent::YandexList(kind, id) => self.load(Fetch::YandexList(kind, id), from_voice),
+            Intent::YandexWave => self.load(Fetch::YandexWave, from_voice),
+            Intent::YandexTuned => {
+                if self.wave.on() {
+                    self.ask_wave(true);
+                }
+            }
+            Intent::YandexDisliked(id) => {
+                let current = self.queue.get(self.index).filter(|_| self.active());
+                if current.is_some_and(|t| t.yandex.as_ref() == Some(&id)) {
+                    self.tell_skipped("dislike");
+                    self.advance();
+                }
+            }
             Intent::NowPlaying if self.active() && self.speech => {
                 if let Some(track) = self.queue.get(self.index) {
                     self.silence(from_voice);
@@ -980,11 +1092,16 @@ impl App {
                 self.silence(from_voice);
                 self.player.pause();
             }
+            // Between two tracks of the wave: the next one does not start.
+            Intent::Pause if self.wave.dry() => {
+                self.silence(from_voice);
+                self.wave.hush();
+            }
             Intent::Resume => {
                 if self.player.state() == PAUSED {
                     self.silence(from_voice);
                     self.player.resume();
-                } else if self.active() {
+                } else if self.active() || self.wave.dry() {
                     // Still loading; nothing to resume.
                 } else if let Some(query) = self.last_query.clone() {
                     self.search(query, from_voice);
@@ -992,8 +1109,9 @@ impl App {
             }
             Intent::Next if self.active() => {
                 self.silence(from_voice);
-                if self.index + 1 < self.queue.len() {
-                    self.start(self.index + 1);
+                if self.index + 1 < self.queue.len() || self.wave.on() {
+                    self.tell_skipped("skip");
+                    self.advance();
                 }
             }
             Intent::Previous if self.active() => {
@@ -1019,6 +1137,9 @@ impl App {
             }
             Intent::Jump(index) if index < self.queue.len() => {
                 self.silence(from_voice);
+                if index > self.index {
+                    self.tell_skipped("skip");
+                }
                 self.start(index);
             }
             Intent::Loop(on) if self.active() || !on => {
@@ -1080,6 +1201,7 @@ impl App {
             Message::Queue { request, tracks } if request == self.request => {
                 self.failures = 0;
                 self.repeat = false;
+                self.wave.loaded(request);
                 self.queue = tracks;
                 self.start(0);
             }
@@ -1089,11 +1211,17 @@ impl App {
                     self.say(text, true);
                 }
             }
+            Message::Wave { turn, fresh, tracks } => {
+                if self.wave.answered(turn) {
+                    self.wave_came(fresh, tracks);
+                }
+            }
             Message::Unplayable(generation, error) if generation == self.generation => {
                 self.fail_current(&error)
             }
             Message::Sleep(id) if id == self.sleep_id && self.sleep_at.is_some() => {
                 self.sleep_at = None;
+                self.wave.hush();
                 eprintln!("sleep: time is up, pausing");
                 if self.player.state() == PLAYING {
                     self.player.pause();
@@ -1113,6 +1241,9 @@ impl App {
         match event {
             PlayerEvent::Started(g) if g == self.generation => {
                 self.failures = 0;
+                if std::mem::take(&mut self.unheard) {
+                    self.tell_wave("trackStarted", None);
+                }
                 // Alice may start her own player a moment after ours (a voice request while
                 // Yandex Music was active): pause it again shortly, not only every 10 s.
                 let guard = self.guard.clone();
@@ -1125,7 +1256,10 @@ impl App {
             }
             // On repeat the same track starts again instead of the next one.
             PlayerEvent::Ended(g) if g == self.generation && self.repeat => self.start_at(self.index, 0),
-            PlayerEvent::Ended(g) if g == self.generation => self.advance(),
+            PlayerEvent::Ended(g) if g == self.generation => {
+                self.tell_skipped("trackFinished");
+                self.advance();
+            }
             PlayerEvent::Failed(g, error) if g == self.generation => self.fail_current(&error),
             _ => {}
         }
@@ -1231,6 +1365,8 @@ async fn daemon(options: Options) -> Result<(), String> {
         speech: config.speech,
         handed_over: false,
         repeat: false,
+        wave: wave::Endless::default(),
+        unheard: false,
         prefetch: Arc::new(Mutex::new(None)),
         sleep_at: None,
         sleep_id: 0,
@@ -1259,6 +1395,7 @@ async fn daemon(options: Options) -> Result<(), String> {
             Some(event) = player_events.recv() => app.player_event(event),
             _ = listening.notified() => app.listening(),
             _ = tick.tick() => {
+                app.fill_wave();
                 app.prefetch_near_end();
                 app.count_heard();
                 let state = app.player.state();
@@ -1381,6 +1518,7 @@ mod tests {
             index: 2,
             position: 61,
             repeat: false,
+            wave: true,
             sleep: Some(30),
             signed_in: true,
             volume: 40,
@@ -1408,7 +1546,7 @@ mod tests {
         assert!(!json.contains('\n'));
         assert_eq!(
             json,
-            r#"{"state":"playing","index":2,"position":61,"repeat":false,"sleep":30,"signed_in":true,"volume":40,"voice":false,"queue":[{"id":1,"artist":"A","title":"One","duration":200,"art":"https://i1.sndcdn.com/a.jpg","url":""},{"id":2,"artist":"B \"q\"","title":"Two\nlines","duration":0,"art":"","url":""}]}"#
+            r#"{"state":"playing","index":2,"position":61,"repeat":false,"wave":true,"sleep":30,"signed_in":true,"volume":40,"voice":false,"queue":[{"id":1,"artist":"A","title":"One","duration":200,"art":"https://i1.sndcdn.com/a.jpg","url":""},{"id":2,"artist":"B \"q\"","title":"Two\nlines","duration":0,"art":"","url":""}]}"#
         );
     }
     #[test]
